@@ -46,7 +46,7 @@ class ConsumeTestCommand extends Command
                 return self::FAILURE;
             }
 
-            $this->info(sprintf('RabbitMQ consume test passed on queue [%s].', $queue !== '' ? $queue : 'broker-named exclusive queue'));
+            $this->info(sprintf('RabbitMQ consume test passed on queue [%s].', $result->queue ?? $queue));
             $this->line($result->message);
 
             return self::SUCCESS;

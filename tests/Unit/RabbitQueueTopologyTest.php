@@ -415,6 +415,17 @@ class RabbitQueueTopologyTest extends TestCase
         $this->assertSame([], $channel->published);
     }
 
+    public function test_retry_scan_is_capped_so_skipped_messages_do_not_pile_up_in_memory(): void
+    {
+        $channel = new FakeAmqpChannel();
+        $channel->getQueues['jobs.dead'] = array_map(fn (int $i): FakeDeliveredMessage => $this->deadLetter('{"uuid":"x' . $i . '"}', ['x-first-death-queue' => 'elsewhere']), range(1, 10));
+
+        $result = $this->queue($channel, ['dead_letter' => ['queue' => 'jobs.dead']])->retryDeadLetters(100, null, 3);
+
+        $this->assertSame(['moved' => 0, 'skipped' => 3, 'reasons' => ['target not allowed' => 3]], $result);
+        $this->assertCount(7, $channel->getQueues['jobs.dead']);
+    }
+
     public function test_retry_requires_a_dead_letter_queue(): void
     {
         $this->expectException(ConfigurationException::class);

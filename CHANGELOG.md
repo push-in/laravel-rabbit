@@ -19,6 +19,7 @@ All notable changes to `pushinbr/laravel-rabbit` will be documented in this file
 
 - **Behavior change:** when a publish waits for its confirm, a `basic.nack` from the broker now throws `PublishRejectedException`. Before, `dispatch()` and every other confirmed publish treated a nack as success and the message was lost.
 - Exceptions thrown by `onAck()`, `onNack()` and `onReturned()` listeners are reported and no longer break the publish.
+- The package now installs its own ack, nack and return handlers on each channel it publishes on. Handlers set directly on the native php-amqplib channel are replaced; register them through `onAck()`, `onNack()` and `onReturned()` instead.
 - `rabbitmq:consume-test --keep-queue` declares a durable queue and requires `--queue`.
 - `rabbitmq:doctor` reports a failed round trip as `[fail]` instead of crashing.
 - Config files published before 0.2.0 still get the new `laravel_queue` keys (queue type, dead letter) from the package defaults.

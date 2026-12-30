@@ -376,11 +376,11 @@ class RabbitQueue extends Queue implements QueueContract, ClearableQueue
      * is checked against the target before republishing; nothing is ever re-signed. Messages that are
      * skipped stay unacknowledged until the run ends and then go back to the dead letter queue, so one
      * bad message never blocks the rest. A publish the broker cannot route (mandatory return) is
-     * treated as skipped, never acknowledged.
+     * treated as skipped, never acknowledged. One run looks at no more than $scan messages.
      *
      * @return array{moved: int, skipped: int, reasons: array<string, int>}
      */
-    public function retryDeadLetters(int $limit = 100, ?string $targetQueue = null): array
+    public function retryDeadLetters(int $limit = 100, ?string $targetQueue = null, int $scan = 1000): array
     {
         $deadLetterQueue = $this->deadLetterQueue();
 
@@ -403,7 +403,8 @@ class RabbitQueue extends Queue implements QueueContract, ClearableQueue
         // Scan at most what is in the queue now: skipped messages stay unacknowledged during the
         // run, and anything dead-lettered again meanwhile lands behind them and waits for the next run.
         $declaration = $this->channel()->queueDeclare($deadLetterQueue, true);
-        $remaining = (int) ($declaration[1] ?? 0);
+        // Skipped messages are held in memory until the run ends, so the scan is also capped.
+        $remaining = min((int) ($declaration[1] ?? 0), max(1, $scan));
 
         try {
             while ($result['moved'] < $limit && $remaining-- > 0) {

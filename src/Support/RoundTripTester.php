@@ -79,7 +79,7 @@ class RoundTripTester
             if ($this->messageMatches($message, $messageId)) {
                 $message->ack();
 
-                return new RoundTripResult(true, sprintf('Round-trip message [%s] was published and consumed.', $messageId), $messageId);
+                return new RoundTripResult(true, sprintf('Round-trip message [%s] was published and consumed.', $messageId), $messageId, $queue);
             }
 
             $message->nack(true);

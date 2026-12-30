@@ -13,6 +13,7 @@ class DeadLettersCommand extends Command
         {--queue-connection=rabbitmq : Laravel queue connection name}
         {--retry : Move dead-lettered messages back to the queue they came from}
         {--limit=100 : Maximum number of messages to move with --retry}
+        {--scan=1000 : Maximum number of messages to look at in one --retry run}
         {--queue= : Move messages to this queue instead of their original queue}';
 
     protected $description = 'Show or retry messages in the Laravel queue dead letter queue.';
@@ -50,8 +51,16 @@ class DeadLettersCommand extends Command
                 return self::FAILURE;
             }
 
+            $scan = (int) $this->option('scan');
+
+            if ($scan < 1) {
+                $this->error('The --scan option must be at least 1.');
+
+                return self::FAILURE;
+            }
+
             $target = $this->option('queue');
-            $result = $queue->retryDeadLetters($limit, is_string($target) && $target !== '' ? $target : null);
+            $result = $queue->retryDeadLetters($limit, is_string($target) && $target !== '' ? $target : null, $scan);
 
             $this->info(sprintf('Moved %d message(s) out of dead letter queue [%s].', $result['moved'], $deadLetterQueue));
 

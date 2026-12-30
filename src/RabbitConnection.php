@@ -32,7 +32,7 @@ class RabbitConnection
     /** @var array<string, bool> channels whose ack/nack/return handlers are installed */
     private array $handledChannels = [];
 
-    /** @var array<string, array{message: AMQPMessage, nacked: bool, returned: bool}> outcome of the publish being confirmed, per channel */
+    /** @var array<string, array{message: AMQPMessage, exchange: string, routing_key: string, nacked: bool, returned: bool}> outcome of the publish being confirmed, per channel */
     private array $publishOutcome = [];
 
     /** @var array{ack: callable|null, nack: callable|null, return: callable|null} */
@@ -287,7 +287,7 @@ class RabbitConnection
         }
 
         $this->installPublishHandlers($channelKey, $channel);
-        $this->publishOutcome[$channelKey] = ['message' => $message, 'nacked' => false, 'returned' => false];
+        $this->publishOutcome[$channelKey] = ['message' => $message, 'exchange' => $exchange, 'routing_key' => $routingKey, 'nacked' => false, 'returned' => false];
 
         $channel->basicPublish(
             $message,
@@ -483,7 +483,13 @@ class RabbitConnection
             $returned = $arguments[4] ?? null;
             $pending = $this->publishOutcome[$key]['message'] ?? null;
 
-            if ($returned instanceof AMQPMessage && $pending instanceof AMQPMessage && $this->sameMessage($pending, $returned)) {
+            if (
+                $returned instanceof AMQPMessage
+                && $pending instanceof AMQPMessage
+                && ($arguments[2] ?? null) === ($this->publishOutcome[$key]['exchange'] ?? null)
+                && ($arguments[3] ?? null) === ($this->publishOutcome[$key]['routing_key'] ?? null)
+                && $this->sameMessage($pending, $returned)
+            ) {
                 $this->publishOutcome[$key]['returned'] = true;
             }
 

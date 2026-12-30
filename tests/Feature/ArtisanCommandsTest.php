@@ -168,7 +168,7 @@ class ArtisanCommandsTest extends TestCase
         $fake->connection->channel->loopbackPublishes = true;
 
         $this->artisan('rabbitmq:consume-test')
-            ->expectsOutput('RabbitMQ consume test passed on queue [broker-named exclusive queue].')
+            ->expectsOutput('RabbitMQ consume test passed on queue [amq.gen-fake].')
             ->assertSuccessful();
         $this->artisan('rabbitmq:consume-test', ['--queue' => 'healthcheck', '--durable' => true])->assertSuccessful();
 
