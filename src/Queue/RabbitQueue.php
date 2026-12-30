@@ -454,7 +454,15 @@ class RabbitQueue extends Queue implements QueueContract, ClearableQueue
                 }
 
                 if ($reason !== null) {
-                    $held[] = $message;
+                    // Permanent reasons go to the back of the dead letter queue (confirmed first,
+                    // then acked) so they never pile up at the front and hide movable messages.
+                    // Transient ones (broker rejected, unroutable) are held and requeued in place.
+                    if (! in_array($reason, ['rejected by broker', 'unroutable target'], true) && $this->parkDeadLetter($message, $deadLetterQueue)) {
+                        $message->ack();
+                    } else {
+                        $held[] = $message;
+                    }
+
                     $result['skipped']++;
                     $result['reasons'][$reason] = ($result['reasons'][$reason] ?? 0) + 1;
                     continue;
@@ -474,6 +482,35 @@ class RabbitQueue extends Queue implements QueueContract, ClearableQueue
         }
 
         return $result;
+    }
+
+    private function parkDeadLetter(AMQPMessage $message, string $deadLetterQueue): bool
+    {
+        $properties = [];
+
+        foreach (['content_type', 'content_encoding', 'delivery_mode', 'priority', 'correlation_id', 'reply_to', 'message_id', 'timestamp', 'type', 'app_id'] as $property) {
+            if ($message->has($property)) {
+                $properties[$property] = $message->get($property);
+            }
+        }
+
+        $properties['headers'] = $this->messageHeaders($message);
+
+        try {
+            $this->rabbit()->publish($message->getBody(), $deadLetterQueue, '', $properties, [
+                'prepare_channel' => false,
+                'confirm_select' => true,
+                'confirm' => true,
+                'wait' => true,
+                'mandatory' => true,
+                'wait_for_returns' => true,
+                'throw_on_return' => true,
+            ]);
+        } catch (PublishRejectedException) {
+            return false;
+        }
+
+        return true;
     }
 
     /**

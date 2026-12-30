@@ -230,4 +230,30 @@ class RealBrokerTest extends TestCase
         $this->assertSame(0, $q->deadLetterSize());
         $this->assertSame(1, $q->size());
     }
+
+    public function test_a_front_of_unmovable_messages_never_hides_the_good_ones(): void
+    {
+        $suffix = bin2hex(random_bytes(3));
+        $dead = "it.front.dead.$suffix";
+        $q = $this->q(['queue' => "it.front.$suffix", 'dead_letter' => ['queue' => $dead]]);
+        $q->pushRaw('{"uuid":"warm"}');
+        $q->pop()?->delete();
+        $conn = $q->getRabbitConnection();
+
+        for ($i = 0; $i < 25; $i++) {
+            $conn->publish('{"uuid":"bad' . $i . '"}', $dead, '', ['headers' => ['laravel-queue' => 'not.allowed']], ['prepare_channel' => false]);
+        }
+        $conn->publish('{"uuid":"good"}', $dead, '', ['headers' => ['x-first-death-queue' => "it.front.$suffix"]], ['prepare_channel' => false]);
+        usleep(300000);
+
+        $moved = 0;
+        for ($run = 0; $run < 2 && $moved === 0; $run++) {
+            $moved += $q->retryDeadLetters(1, null, 20)['moved'];
+        }
+
+        $this->assertSame(1, $moved, 'the good message must come out within two runs');
+        usleep(500000);
+        $this->assertSame(25, $q->deadLetterSize());
+        $this->assertSame(1, $q->size());
+    }
 }

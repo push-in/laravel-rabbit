@@ -198,10 +198,13 @@ class RabbitQueueTopologyTest extends TestCase
         $result = $this->queue($channel, ['dead_letter' => ['queue' => 'jobs.dead']])->retryDeadLetters();
 
         $this->assertSame(['moved' => 1, 'skipped' => 2, 'reasons' => ['target not allowed' => 2]], $result);
-        $this->assertSame(['default'], array_column($channel->published, 'routingKey'));
+        // permanently skipped messages are parked at the back of the dead letter queue, unchanged
+        $this->assertSame(['jobs.dead', 'jobs.dead', 'default'], array_column($channel->published, 'routingKey'));
+        $this->assertSame('{"uuid":"evil"}', $channel->published[0]['message']->getBody());
+        $this->assertSame(['x-first-death-queue' => 'payments.internal'], $channel->published[0]['message']->get('application_headers')->getNativeData());
         $this->assertNotContains('payments.internal', array_column($channel->queueDeclarations, 'queue'));
-        $this->assertTrue($forged->nacked && $forged->requeued);
-        $this->assertTrue($self->nacked && $self->requeued);
+        $this->assertTrue($forged->acked && ! $forged->nacked);
+        $this->assertTrue($self->acked);
         $this->assertTrue($good->acked);
     }
 
@@ -268,7 +271,8 @@ class RabbitQueueTopologyTest extends TestCase
         $result = $this->queue($channel, ['dead_letter' => ['queue' => 'jobs.dead', 'max_retries' => 3]])->retryDeadLetters();
 
         $this->assertSame(['moved' => 0, 'skipped' => 1, 'reasons' => ['retry limit reached' => 1]], $result);
-        $this->assertSame([], $channel->published);
+        $this->assertSame(['jobs.dead'], array_column($channel->published, 'routingKey'));
+        $this->assertSame(3, $channel->published[0]['message']->get('application_headers')->getNativeData()['laravel-dead-letter-retries']);
     }
 
     public function test_retry_respects_the_limit_and_the_operator_target(): void
@@ -424,6 +428,20 @@ class RabbitQueueTopologyTest extends TestCase
 
         $this->assertSame(['moved' => 0, 'skipped' => 3, 'reasons' => ['target not allowed' => 3]], $result);
         $this->assertCount(7, $channel->getQueues['jobs.dead']);
+    }
+
+    public function test_a_parked_message_that_cannot_be_republished_is_requeued_in_place(): void
+    {
+        $channel = new FakeAmqpChannel();
+        $channel->rejected = ['jobs.dead'];
+        $message = $this->deadLetter('{"uuid":"a"}', ['x-first-death-queue' => 'elsewhere']);
+        $channel->getQueues['jobs.dead'] = [$message];
+
+        $result = $this->queue($channel, ['dead_letter' => ['queue' => 'jobs.dead']])->retryDeadLetters();
+
+        $this->assertSame(['moved' => 0, 'skipped' => 1, 'reasons' => ['target not allowed' => 1]], $result);
+        $this->assertFalse($message->acked);
+        $this->assertTrue($message->nacked && $message->requeued);
     }
 
     public function test_retry_requires_a_dead_letter_queue(): void

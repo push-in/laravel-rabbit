@@ -249,7 +249,7 @@ class ArtisanCommandsTest extends TestCase
             ->expectsOutput('  target not allowed: 1')
             ->assertSuccessful();
 
-        $this->assertSame('orders', $channel->published[array_key_last($channel->published)]['routingKey']);
+        $this->assertSame(['orders', 'jobs.dead'], array_slice(array_column($channel->published, 'routingKey'), -2));
     }
 
     private function bindFakeRabbit(): FakeAmqpFactory
