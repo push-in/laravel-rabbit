@@ -59,6 +59,12 @@ class FakeAmqpChannel implements AmqpChannel
 
     public int $declaredMessageCount = 0;
 
+    /** @var array<int, string> routing keys the fake broker returns as unroutable */
+    public array $unroutable = [];
+
+    /** @var callable|null */
+    public $returnListener = null;
+
     public bool $consuming = false;
 
     private $consumerCallback = null;
@@ -246,10 +252,16 @@ class FakeAmqpChannel implements AmqpChannel
     public function waitForPendingAcksReturns(int|float $timeout = 0): void
     {
         $this->ackReturnWaits[] = $timeout;
+        $last = $this->published[array_key_last($this->published)] ?? null;
+
+        if ($last !== null && $last['mandatory'] && in_array($last['routingKey'], $this->unroutable, true) && $this->returnListener !== null) {
+            ($this->returnListener)($last['message']);
+        }
     }
 
     public function setReturnListener(callable $callback): void
     {
+        $this->returnListener = $callback;
     }
 
     public function setAckHandler(callable $callback): void

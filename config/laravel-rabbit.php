@@ -55,7 +55,14 @@ return [
         'dead_letter' => [
             'queue' => env('RABBITMQ_QUEUE_DEAD_LETTER'),
             'queue_type' => env('RABBITMQ_QUEUE_DEAD_LETTER_TYPE'),
+            // e.g. ['x-max-length' => 100000, 'x-overflow' => 'drop-head'] to cap disk use
             'queue_arguments' => [],
+            // false when x-dead-letter-* comes from a RabbitMQ policy on existing queues
+            'declare_arguments' => (bool) env('RABBITMQ_QUEUE_DEAD_LETTER_DECLARE_ARGUMENTS', true),
+            // --retry only moves messages back to these queues (the default queue is always allowed)
+            'retry_queues' => env('RABBITMQ_QUEUE_DEAD_LETTER_RETRY_QUEUES', ''),
+            // a message retried this many times stays in the dead letter queue
+            'max_retries' => (int) env('RABBITMQ_QUEUE_DEAD_LETTER_MAX_RETRIES', 10),
         ],
     ],
 

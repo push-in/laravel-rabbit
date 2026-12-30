@@ -369,11 +369,16 @@ class RabbitQueue extends Queue implements QueueContract, ClearableQueue
     /**
      * Move dead-lettered messages back to the queue they came from.
      *
-     * Bodies and application headers are republished unchanged (only the broker's x-death
-     * bookkeeping is dropped), so signed payloads keep their original signature and are
-     * verified again by the worker. Nothing is re-signed here.
+     * Only queues this driver owns are valid targets (the default queue plus dead_letter.retry_queues,
+     * or the explicit $targetQueue chosen by the operator). When payload signing is on, the signature
+     * is checked against the target before republishing; nothing is ever re-signed. Messages that are
+     * skipped stay unacknowledged until the run ends and then go back to the dead letter queue, so one
+     * bad message never blocks the rest. A publish the broker cannot route (mandatory return) is
+     * treated as skipped, never acknowledged.
+     *
+     * @return array{moved: int, skipped: int, reasons: array<string, int>}
      */
-    public function retryDeadLetters(int $limit = 100, ?string $targetQueue = null): int
+    public function retryDeadLetters(int $limit = 100, ?string $targetQueue = null): array
     {
         $deadLetterQueue = $this->deadLetterQueue();
 
@@ -386,56 +391,136 @@ class RabbitQueue extends Queue implements QueueContract, ClearableQueue
         }
 
         $this->declareDeadLetterQueue($deadLetterQueue);
-        $moved = 0;
 
-        while ($moved < $limit) {
-            $message = $this->channel()->basicGet($deadLetterQueue, false);
+        $allowed = $this->retryTargets($deadLetterQueue);
+        $maxRetries = max(1, (int) data_get($this->config, 'dead_letter.max_retries', 10));
+        $result = ['moved' => 0, 'skipped' => 0, 'reasons' => []];
+        /** @var array<int, AMQPMessage> $held */
+        $held = [];
+        $returned = false;
 
-            if (! $message instanceof AMQPMessage) {
-                break;
+        $this->channel()->setReturnListener(static function () use (&$returned): void {
+            $returned = true;
+        });
+
+        try {
+            while ($result['moved'] + $result['skipped'] < $limit) {
+                $message = $this->channel()->basicGet($deadLetterQueue, false);
+
+                if (! $message instanceof AMQPMessage) {
+                    break;
+                }
+
+                $headers = $this->messageHeaders($message);
+                $queue = $targetQueue ?? $this->deadLetterOrigin($headers);
+                $retries = max(0, (int) ($headers['laravel-dead-letter-retries'] ?? 0));
+
+                $reason = match (true) {
+                    $targetQueue === null && ! in_array($queue, $allowed, true) => 'target not allowed',
+                    $retries >= $maxRetries => 'retry limit reached',
+                    ! $this->messageSignatureIsValid($message, $queue) => 'invalid signature',
+                    default => null,
+                };
+
+                if ($reason === null) {
+                    $this->ensureQueue($queue);
+
+                    $returned = false;
+
+                    try {
+                        $this->rabbit()->publish(
+                        $message->getBody(),
+                        $this->routingKey($queue),
+                        $this->exchange(),
+                        $this->retryProperties($message, $headers, $retries),
+                        [
+                            'prepare_channel' => false,
+                            'confirm_select' => true,
+                            'confirm' => true,
+                            'wait' => true,
+                            'mandatory' => true,
+                            'wait_for_returns' => true,
+                        ],
+                        );
+                    } catch (Throwable $exception) {
+                        $held[] = $message;
+
+                        throw $exception;
+                    }
+
+                    if ($returned) {
+                        $reason = 'unroutable target';
+                    }
+                }
+
+                if ($reason !== null) {
+                    $held[] = $message;
+                    $result['skipped']++;
+                    $result['reasons'][$reason] = ($result['reasons'][$reason] ?? 0) + 1;
+                    continue;
+                }
+
+                $message->ack();
+                $result['moved']++;
             }
-
-            $headers = $this->messageHeaders($message);
-            $queue = $targetQueue ?? $this->deadLetterOrigin($headers, $deadLetterQueue);
-
-            if ($queue === $deadLetterQueue) {
-                $message->nack(true);
-
-                throw new ConfigurationException('A dead-lettered message points back to the dead letter queue; pass --queue to choose a target.');
-            }
-
-            $this->ensureQueue($queue);
-
-            $properties = [];
-
-            foreach (['content_type', 'content_encoding', 'delivery_mode', 'priority', 'correlation_id', 'reply_to', 'message_id', 'timestamp', 'type', 'app_id'] as $property) {
-                if ($message->has($property)) {
-                    $properties[$property] = $message->get($property);
+        } finally {
+            foreach ($held as $message) {
+                try {
+                    $message->nack(true);
+                } catch (Throwable) {
+                    // The channel is gone; the broker requeues unacknowledged deliveries itself.
                 }
             }
-
-            $properties['headers'] = array_filter(
-                $headers,
-                static fn (string $key): bool => $key !== 'x-death' && ! str_starts_with($key, 'x-first-death-') && ! str_starts_with($key, 'x-last-death-'),
-                ARRAY_FILTER_USE_KEY,
-            );
-
-            try {
-                $this->rabbit()->publish($message->getBody(), $this->routingKey($queue), $this->exchange(), $properties, [
-                    'prepare_channel' => false,
-                    'confirm_select' => true,
-                ]);
-            } catch (Throwable $exception) {
-                $message->nack(true);
-
-                throw $exception;
-            }
-
-            $message->ack();
-            $moved++;
         }
 
-        return $moved;
+        return $result;
+    }
+
+    /**
+     * @return array<int, string>
+     */
+    private function retryTargets(string $deadLetterQueue): array
+    {
+        $queues = data_get($this->config, 'dead_letter.retry_queues', []);
+        $queues = is_string($queues) ? explode(',', $queues) : (array) $queues;
+        $queues[] = $this->default;
+
+        return array_values(array_filter(
+            array_unique(array_map(static fn (mixed $queue): string => trim((string) $queue), $queues)),
+            static fn (string $queue): bool => $queue !== '' && $queue !== $deadLetterQueue,
+        ));
+    }
+
+    /**
+     * @param array<string, mixed> $headers
+     *
+     * @return array<string, mixed>
+     */
+    private function retryProperties(AMQPMessage $message, array $headers, int $retries): array
+    {
+        $properties = [];
+
+        foreach (['content_type', 'content_encoding', 'delivery_mode', 'priority', 'correlation_id', 'reply_to', 'message_id', 'timestamp', 'type', 'app_id'] as $property) {
+            if ($message->has($property)) {
+                $properties[$property] = $message->get($property);
+            }
+        }
+
+        // Broker bookkeeping and delivery scheduling never survive a retry: x-death history, a
+        // delivery time or delayed-exchange delay that could hide the message, and delivery counts.
+        $headers = array_filter(
+            $headers,
+            static fn (string $key): bool => ! in_array($key, ['x-death', 'x-opt-delivery-time', 'x-delay', 'x-delivery-count'], true)
+                && ! str_starts_with($key, 'x-first-death-')
+                && ! str_starts_with($key, 'x-last-death-'),
+            ARRAY_FILTER_USE_KEY,
+        );
+
+        $headers['laravel-attempts'] = max(0, (int) ($headers['laravel-attempts'] ?? 0));
+        $headers['laravel-dead-letter-retries'] = $retries + 1;
+        $properties['headers'] = $headers;
+
+        return $properties;
     }
 
     /**
@@ -447,17 +532,28 @@ class RabbitQueue extends Queue implements QueueContract, ClearableQueue
             (string) data_get($this->config, 'queue_type', ''),
             'queue_type',
             (bool) data_get($this->config, 'durable', true),
-            (bool) data_get($this->config, 'exclusive', false) || (bool) data_get($this->config, 'auto_delete', false),
+            $this->queueIsTransient(),
         );
 
         $deadLetterQueue = $this->deadLetterQueue();
 
-        if ($deadLetterQueue !== null && $queue !== $deadLetterQueue) {
+        if ($deadLetterQueue !== null && $queue !== $deadLetterQueue && (bool) data_get($this->config, 'dead_letter.declare_arguments', true)) {
             $arguments['x-dead-letter-exchange'] = '';
             $arguments['x-dead-letter-routing-key'] = $deadLetterQueue;
         }
 
-        return array_replace($arguments, (array) data_get($this->config, 'queue_arguments', []));
+        $arguments = array_replace($arguments, (array) data_get($this->config, 'queue_arguments', []));
+
+        if (isset($arguments['x-queue-type'])) {
+            $this->queueTypeArgument((string) $arguments['x-queue-type'], 'queue_arguments.x-queue-type', (bool) data_get($this->config, 'durable', true), $this->queueIsTransient());
+        }
+
+        return $arguments;
+    }
+
+    private function queueIsTransient(): bool
+    {
+        return (bool) data_get($this->config, 'exclusive', false) || (bool) data_get($this->config, 'auto_delete', false);
     }
 
     /**
@@ -522,7 +618,7 @@ class RabbitQueue extends Queue implements QueueContract, ClearableQueue
     /**
      * @param array<string, mixed> $headers
      */
-    private function deadLetterOrigin(array $headers, string $deadLetterQueue): string
+    private function deadLetterOrigin(array $headers): string
     {
         $origin = $headers['x-first-death-queue'] ?? null;
 
@@ -548,23 +644,22 @@ class RabbitQueue extends Queue implements QueueContract, ClearableQueue
         $delayQueue = $this->delayQueueName($queue, $delay);
 
         if (! isset($this->declaredDelayQueues[$delayQueue])) {
-            $this->channel()->queueDeclare(
-                $delayQueue,
-                false,
-                true,
-                false,
-                (bool) data_get($this->config, 'delay.auto_delete', false),
-                false,
-                array_replace(
-                    $this->queueTypeArgument((string) data_get($this->config, 'delay.queue_type', ''), 'delay.queue_type', true, (bool) data_get($this->config, 'delay.auto_delete', false)),
-                    [
-                        'x-message-ttl' => $delay * 1000,
-                        'x-dead-letter-exchange' => $this->exchange(),
-                        'x-dead-letter-routing-key' => $this->routingKey($queue),
-                    ],
-                    (array) data_get($this->config, 'delay.queue_arguments', []),
-                ),
+            $autoDelete = (bool) data_get($this->config, 'delay.auto_delete', false);
+            $arguments = array_replace(
+                $this->queueTypeArgument((string) data_get($this->config, 'delay.queue_type', ''), 'delay.queue_type', true, $autoDelete),
+                [
+                    'x-message-ttl' => $delay * 1000,
+                    'x-dead-letter-exchange' => $this->exchange(),
+                    'x-dead-letter-routing-key' => $this->routingKey($queue),
+                ],
+                (array) data_get($this->config, 'delay.queue_arguments', []),
             );
+
+            if (isset($arguments['x-queue-type'])) {
+                $this->queueTypeArgument((string) $arguments['x-queue-type'], 'delay.queue_arguments.x-queue-type', true, $autoDelete);
+            }
+
+            $this->channel()->queueDeclare($delayQueue, false, true, false, $autoDelete, false, $arguments);
 
             $this->declaredDelayQueues[$delayQueue] = true;
         }
@@ -593,7 +688,7 @@ class RabbitQueue extends Queue implements QueueContract, ClearableQueue
      */
     private function laterUsingDeliveryTime(int $delay, string $payload, string $queue, array $options): mixed
     {
-        if (strtolower(trim((string) data_get($this->config, 'queue_type', ''))) !== 'quorum') {
+        if (strtolower(trim((string) ($this->queueArguments($queue)['x-queue-type'] ?? ''))) !== 'quorum') {
             throw new ConfigurationException('The delivery-time delay strategy needs RABBITMQ_QUEUE_TYPE=quorum on RabbitMQ 4.4 or newer.');
         }
 

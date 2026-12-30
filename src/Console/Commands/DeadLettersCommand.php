@@ -51,14 +51,27 @@ class DeadLettersCommand extends Command
             }
 
             $target = $this->option('queue');
-            $moved = $queue->retryDeadLetters($limit, is_string($target) && $target !== '' ? $target : null);
+            $result = $queue->retryDeadLetters($limit, is_string($target) && $target !== '' ? $target : null);
 
-            $this->info(sprintf('Moved %d message(s) out of dead letter queue [%s].', $moved, $deadLetterQueue));
+            $this->info(sprintf('Moved %d message(s) out of dead letter queue [%s].', $result['moved'], $deadLetterQueue));
+
+            if ($result['skipped'] > 0) {
+                $this->warn(sprintf('Left %d message(s) in the dead letter queue:', $result['skipped']));
+
+                foreach ($result['reasons'] as $reason => $count) {
+                    $this->line(sprintf('  %s: %d', $reason, $count));
+                }
+            }
 
             return self::SUCCESS;
         } catch (Throwable $exception) {
             $this->error('Unable to process the RabbitMQ dead letter queue.');
-            $this->line($exception->getMessage());
+
+            if ($exception instanceof \Pushin\LaravelRabbit\Exceptions\ConfigurationException || $this->output->isVerbose()) {
+                $this->line($exception->getMessage());
+            } else {
+                $this->line('Run again with -v for the broker error.');
+            }
 
             return self::FAILURE;
         }

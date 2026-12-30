@@ -174,9 +174,9 @@ class RabbitConnection
         $options = array_replace(data_get($this->config, 'queue', []), $options);
         $queue ??= (string) data_get($options, 'name', '');
         $arguments = (array) data_get($options, 'arguments', []);
-        $type = strtolower(trim((string) data_get($options, 'type', '')));
+        $type = strtolower(trim((string) ($arguments['x-queue-type'] ?? data_get($options, 'type', ''))));
 
-        if ($type !== '' && ! array_key_exists('x-queue-type', $arguments)) {
+        if ($type !== '') {
             if (! in_array($type, ['classic', 'quorum', 'stream'], true)) {
                 throw new ConfigurationException(sprintf('Unsupported RabbitMQ queue type [%s].', $type));
             }

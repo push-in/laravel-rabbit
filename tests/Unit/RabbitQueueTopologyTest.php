@@ -3,6 +3,7 @@
 namespace Pushin\LaravelRabbit\Tests\Unit;
 
 use Illuminate\Container\Container;
+use PhpAmqpLib\Message\AMQPMessage;
 use PhpAmqpLib\Wire\AMQPTable;
 use Pushin\LaravelRabbit\Exceptions\ConfigurationException;
 use Pushin\LaravelRabbit\Queue\RabbitQueue;
@@ -145,30 +146,34 @@ class RabbitQueueTopologyTest extends TestCase
         $this->assertSame([], $channel->queueDeclarations[0]['arguments']);
     }
 
-    public function test_retry_moves_dead_letters_back_to_their_origin_without_touching_signatures(): void
+    public function test_retry_moves_dead_letters_back_to_their_origin_and_strips_scheduling_headers(): void
     {
         $channel = new FakeAmqpChannel();
         $first = $this->deadLetter('{"uuid":"a"}', [
             'laravel-queue' => 'emails',
             'laravel-attempts' => 2,
-            'laravel-signature' => 'original-signature',
             'x-first-death-queue' => 'emails',
             'x-first-death-reason' => 'rejected',
             'x-last-death-queue' => 'emails',
             'x-death' => [['queue' => 'emails', 'reason' => 'rejected', 'count' => 1]],
+            'x-opt-delivery-time' => 4102444800000,
+            'x-delay' => 999999,
+            'x-delivery-count' => 99,
         ]);
         $second = $this->deadLetter('{"uuid":"b"}', [
             'laravel-queue' => 'reports',
+            'laravel-attempts' => -999,
             'x-death' => [['queue' => 'reports', 'reason' => 'delivery_limit', 'count' => 1]],
         ]);
         $channel->getQueues['jobs.dead'] = [$first, $second];
 
-        $moved = $this->queue($channel, ['exchange' => 'jobs', 'dead_letter' => ['queue' => 'jobs.dead']])->retryDeadLetters(10);
+        $result = $this->queue($channel, ['exchange' => 'jobs', 'dead_letter' => ['queue' => 'jobs.dead', 'retry_queues' => 'emails, reports']])->retryDeadLetters(10);
 
-        $this->assertSame(2, $moved);
+        $this->assertSame(['moved' => 2, 'skipped' => 0, 'reasons' => []], $result);
         $this->assertTrue($first->acked);
         $this->assertTrue($second->acked);
         $this->assertSame(['jobs', 'emails'], [$channel->published[0]['exchange'], $channel->published[0]['routingKey']]);
+        $this->assertTrue($channel->published[0]['mandatory']);
         $this->assertSame('reports', $channel->published[1]['routingKey']);
 
         $message = $channel->published[0]['message'];
@@ -177,23 +182,107 @@ class RabbitQueueTopologyTest extends TestCase
         $this->assertSame([
             'laravel-queue' => 'emails',
             'laravel-attempts' => 2,
-            'laravel-signature' => 'original-signature',
+            'laravel-dead-letter-retries' => 1,
         ], $message->get('application_headers')->getNativeData());
+        $this->assertSame(0, $channel->published[1]['message']->get('application_headers')->getNativeData()['laravel-attempts']);
     }
 
-    public function test_retry_respects_the_limit_and_the_target_override(): void
+    public function test_retry_only_targets_allowed_queues_and_keeps_going_past_bad_messages(): void
+    {
+        $channel = new FakeAmqpChannel();
+        $forged = $this->deadLetter('{"uuid":"evil"}', ['x-first-death-queue' => 'payments.internal']);
+        $self = $this->deadLetter('{"uuid":"loop"}', ['x-first-death-queue' => 'jobs.dead']);
+        $good = $this->deadLetter('{"uuid":"ok"}', ['x-first-death-queue' => 'default']);
+        $channel->getQueues['jobs.dead'] = [$forged, $self, $good];
+
+        $result = $this->queue($channel, ['dead_letter' => ['queue' => 'jobs.dead']])->retryDeadLetters();
+
+        $this->assertSame(['moved' => 1, 'skipped' => 2, 'reasons' => ['target not allowed' => 2]], $result);
+        $this->assertSame(['default'], array_column($channel->published, 'routingKey'));
+        $this->assertNotContains('payments.internal', array_column($channel->queueDeclarations, 'queue'));
+        $this->assertTrue($forged->nacked && $forged->requeued);
+        $this->assertTrue($self->nacked && $self->requeued);
+        $this->assertTrue($good->acked);
+    }
+
+    public function test_retry_keeps_messages_the_broker_cannot_route(): void
+    {
+        $channel = new FakeAmqpChannel();
+        $channel->unroutable = ['default'];
+        $message = $this->deadLetter('{"uuid":"a"}', ['x-first-death-queue' => 'default']);
+        $channel->getQueues['jobs.dead'] = [$message];
+
+        $result = $this->queue($channel, ['declare' => false, 'dead_letter' => ['queue' => 'jobs.dead']])->retryDeadLetters();
+
+        $this->assertSame(['moved' => 0, 'skipped' => 1, 'reasons' => ['unroutable target' => 1]], $result);
+        $this->assertFalse($message->acked);
+        $this->assertTrue($message->nacked && $message->requeued);
+    }
+
+    public function test_retry_requeues_the_current_message_when_publishing_fails(): void
+    {
+        $channel = new class extends FakeAmqpChannel {
+            public function basicPublish(AMQPMessage $message, string $exchange = '', string $routingKey = '', bool $mandatory = false, bool $immediate = false, ?int $ticket = null): void
+            {
+                throw new \RuntimeException('connection lost');
+            }
+        };
+        $message = $this->deadLetter('{"uuid":"a"}', ['x-first-death-queue' => 'default']);
+        $channel->getQueues['jobs.dead'] = [$message];
+
+        try {
+            $this->queue($channel, ['dead_letter' => ['queue' => 'jobs.dead']])->retryDeadLetters();
+            $this->fail('Expected the publish failure to bubble up.');
+        } catch (\RuntimeException) {
+        }
+
+        $this->assertFalse($message->acked);
+        $this->assertTrue($message->nacked && $message->requeued);
+    }
+
+    public function test_retry_checks_signatures_against_the_target_and_never_resigns(): void
+    {
+        $key = 'test-signing-key';
+        $sign = static fn (string $queue, string $body): string => hash_hmac('sha256', $queue . "\n" . $body, $key);
+        $channel = new FakeAmqpChannel();
+        $valid = $this->deadLetter('{"uuid":"a"}', ['x-first-death-queue' => 'emails', 'laravel-signature' => $sign('emails', '{"uuid":"a"}'), 'laravel-signature-algorithm' => 'hmac-sha256']);
+        $otherQueue = $this->deadLetter('{"uuid":"b"}', ['x-first-death-queue' => 'emails', 'laravel-signature' => $sign('reports', '{"uuid":"b"}'), 'laravel-signature-algorithm' => 'hmac-sha256']);
+        $channel->getQueues['jobs.dead'] = [$valid, $otherQueue];
+
+        $result = $this->queue($channel, [
+            'security' => ['sign_payloads' => true, 'verify_payload_signatures' => true, 'signing_key' => $key],
+            'dead_letter' => ['queue' => 'jobs.dead', 'retry_queues' => ['emails']],
+        ])->retryDeadLetters();
+
+        $this->assertSame(['moved' => 1, 'skipped' => 1, 'reasons' => ['invalid signature' => 1]], $result);
+        $headers = $channel->published[0]['message']->get('application_headers')->getNativeData();
+        $this->assertSame($sign('emails', '{"uuid":"a"}'), $headers['laravel-signature']);
+    }
+
+    public function test_retry_stops_moving_a_message_after_the_retry_limit(): void
+    {
+        $channel = new FakeAmqpChannel();
+        $message = $this->deadLetter('{"uuid":"a"}', ['x-first-death-queue' => 'default', 'laravel-dead-letter-retries' => 3]);
+        $channel->getQueues['jobs.dead'] = [$message];
+
+        $result = $this->queue($channel, ['dead_letter' => ['queue' => 'jobs.dead', 'max_retries' => 3]])->retryDeadLetters();
+
+        $this->assertSame(['moved' => 0, 'skipped' => 1, 'reasons' => ['retry limit reached' => 1]], $result);
+        $this->assertSame([], $channel->published);
+    }
+
+    public function test_retry_respects_the_limit_and_the_operator_target(): void
     {
         $channel = new FakeAmqpChannel();
         $channel->getQueues['jobs.dead'] = [
-            $this->deadLetter('{"uuid":"a"}', ['x-first-death-queue' => 'emails']),
-            $this->deadLetter('{"uuid":"b"}', ['x-first-death-queue' => 'emails']),
+            $this->deadLetter('{"uuid":"a"}', ['x-first-death-queue' => 'elsewhere']),
+            $this->deadLetter('{"uuid":"b"}', ['x-first-death-queue' => 'elsewhere']),
         ];
 
-        $moved = $this->queue($channel, ['dead_letter' => ['queue' => 'jobs.dead']])->retryDeadLetters(1, 'replay');
+        $result = $this->queue($channel, ['dead_letter' => ['queue' => 'jobs.dead']])->retryDeadLetters(1, 'replay');
 
-        $this->assertSame(1, $moved);
-        $this->assertCount(1, $channel->published);
-        $this->assertSame('replay', $channel->published[0]['routingKey']);
+        $this->assertSame(1, $result['moved']);
+        $this->assertSame(['replay'], array_column($channel->published, 'routingKey'));
         $this->assertCount(1, $channel->getQueues['jobs.dead']);
     }
 
@@ -204,30 +293,53 @@ class RabbitQueueTopologyTest extends TestCase
             $this->deadLetter('{"uuid":"a"}', ['x-first-death-queue' => 'laravel.delay.emails.30', 'laravel-queue' => 'emails']),
         ];
 
-        $this->queue($channel, ['dead_letter' => ['queue' => 'jobs.dead']])->retryDeadLetters();
+        $this->queue($channel, ['dead_letter' => ['queue' => 'jobs.dead', 'retry_queues' => 'emails']])->retryDeadLetters();
 
         $this->assertSame('emails', $channel->published[0]['routingKey']);
     }
 
-    public function test_retry_refuses_to_loop_messages_into_the_dead_letter_queue(): void
+    public function test_retry_refuses_the_dead_letter_queue_as_operator_target(): void
+    {
+        $this->expectException(ConfigurationException::class);
+
+        $this->queue(new FakeAmqpChannel(), ['dead_letter' => ['queue' => 'jobs.dead']])->retryDeadLetters(10, 'jobs.dead');
+    }
+
+    public function test_dead_letter_arguments_can_come_from_a_policy(): void
     {
         $channel = new FakeAmqpChannel();
-        $message = $this->deadLetter('{"uuid":"a"}', ['x-first-death-queue' => 'jobs.dead']);
-        $channel->getQueues['jobs.dead'] = [$message];
-        $queue = $this->queue($channel, ['dead_letter' => ['queue' => 'jobs.dead']]);
 
-        try {
-            $queue->retryDeadLetters();
-            $this->fail('Expected a configuration exception.');
-        } catch (ConfigurationException) {
-        }
+        $this->queue($channel, ['dead_letter' => ['queue' => 'jobs.dead', 'declare_arguments' => false]])->pushRaw('{"uuid":"a"}', 'emails');
 
-        $this->assertTrue($message->nacked);
-        $this->assertTrue($message->requeued);
-        $this->assertSame([], $channel->published);
+        $this->assertSame([], $channel->queueDeclarations[1]['arguments']);
+    }
 
+    public function test_overriding_the_queue_type_through_arguments_is_still_validated(): void
+    {
         $this->expectException(ConfigurationException::class);
-        $queue->retryDeadLetters(10, 'jobs.dead');
+
+        $this->queue(new FakeAmqpChannel(), ['queue_arguments' => ['x-queue-type' => 'stream']])->pushRaw('{"uuid":"a"}', 'emails');
+    }
+
+    public function test_delivery_time_uses_the_effective_queue_type(): void
+    {
+        $this->expectException(ConfigurationException::class);
+
+        $this->queue(new FakeAmqpChannel(), [
+            'queue_type' => 'quorum',
+            'queue_arguments' => ['x-queue-type' => 'classic'],
+            'delay' => ['strategy' => 'delivery-time'],
+        ])->laterRaw(5, '{"uuid":"a"}', 'emails');
+    }
+
+    public function test_negative_attempt_headers_do_not_grant_unlimited_tries(): void
+    {
+        $queue = $this->queue(new FakeAmqpChannel());
+        $job = new \Pushin\LaravelRabbit\Queue\Jobs\RabbitJob(new Container(), $queue, $this->deadLetter('{"uuid":"a"}', ['laravel-attempts' => -999]), 'rabbitmq', 'default');
+        $next = new \Pushin\LaravelRabbit\Queue\Jobs\RabbitJob(new Container(), $queue, $this->deadLetter('{"uuid":"b"}', ['laravel-attempts' => 4]), 'rabbitmq', 'default');
+
+        $this->assertSame(1, $job->attempts());
+        $this->assertSame(5, $next->attempts());
     }
 
     public function test_retry_requires_a_dead_letter_queue(): void

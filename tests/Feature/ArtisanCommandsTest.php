@@ -191,11 +191,15 @@ class ArtisanCommandsTest extends TestCase
     {
         $fake = $this->bindFakeRabbit();
         $this->app['config']->set('queue.connections.rabbitmq.dead_letter.queue', 'jobs.dead');
+        $this->app['config']->set('queue.connections.rabbitmq.dead_letter.retry_queues', 'orders');
         $channel = $fake->connection->channel;
         $channel->declaredMessageCount = 1;
         $channel->getQueues['jobs.dead'] = [new \Pushin\LaravelRabbit\Tests\Fakes\FakeDeliveredMessage('{"uuid":"a"}', [
             'message_id' => 'a',
             'application_headers' => new \PhpAmqpLib\Wire\AMQPTable(['x-first-death-queue' => 'orders']),
+        ]), new \Pushin\LaravelRabbit\Tests\Fakes\FakeDeliveredMessage('{"uuid":"b"}', [
+            'message_id' => 'b',
+            'application_headers' => new \PhpAmqpLib\Wire\AMQPTable(['x-first-death-queue' => 'billing']),
         ])];
 
         $this->artisan('rabbitmq:dead-letters')
@@ -208,6 +212,8 @@ class ArtisanCommandsTest extends TestCase
 
         $this->artisan('rabbitmq:dead-letters', ['--retry' => true])
             ->expectsOutput('Moved 1 message(s) out of dead letter queue [jobs.dead].')
+            ->expectsOutput('Left 1 message(s) in the dead letter queue:')
+            ->expectsOutput('  target not allowed: 1')
             ->assertSuccessful();
 
         $this->assertSame('orders', $channel->published[array_key_last($channel->published)]['routingKey']);

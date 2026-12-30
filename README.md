@@ -305,7 +305,7 @@ Things to know:
 
 - RabbitMQ does not change the type of an existing queue. Redeclaring `orders` as quorum when it already exists as classic fails with `PRECONDITION_FAILED`; create a new queue name (or drain and delete the old one) and point workers at it.
 - Since RabbitMQ 4.0, quorum queues have a default delivery limit of 20: a message that keeps being returned to the queue (for example, workers crashing mid-job) is dropped after that. Configure a [dead letter queue](#dead-letter-queue) so those messages are kept. Set your own limit with `queue_arguments` (`'x-delivery-limit' => 5`).
-- Values in `queue_arguments` always win over the generated arguments.
+- Values in `queue_arguments` win over the generated arguments, but the final `x-queue-type` is still validated (no streams for the work queue, no transient quorum queues). The `delivery-time` strategy checks the effective queue type too.
 
 ## Dead Letter Queue
 
@@ -333,9 +333,31 @@ php artisan rabbitmq:dead-letters --retry              # move up to 100 messages
 php artisan rabbitmq:dead-letters --retry --limit=10 --queue=orders
 ```
 
-`--retry` republishes each message with its original body, properties, and application headers (only the broker's `x-death` bookkeeping is dropped) to the queue it was first dead-lettered from. Nothing is re-signed: a message with a bad signature is verified again by the worker and goes back to the dead letter queue.
+How `--retry` decides, message by message:
 
-Adding a dead letter queue to a queue that already exists changes its arguments, which RabbitMQ refuses on redeclare (`PRECONDITION_FAILED`). For existing queues, apply the dead letter settings with a [policy](https://www.rabbitmq.com/docs/dlx#using-policies) instead, or start with a new queue name.
+- **Target.** The queue the message was first dead-lettered from (`x-first-death-queue`, then `x-death`, then the `laravel-queue` header). Those headers can be forged by anyone who can publish to the dead letter queue, so the target must be the default queue or one listed in `RABBITMQ_QUEUE_DEAD_LETTER_RETRY_QUEUES` (comma separated). `--queue=orders` is the operator's explicit choice and skips that list.
+- **Signature.** With payload signing on, the signature is checked against the target before republishing. Nothing is re-signed, so a tampered message, or one signed for another queue, stays in the dead letter queue.
+- **Delivery.** The message is republished with `mandatory` and publisher confirms. If the broker cannot route it (the queue is gone, a binding is missing), it stays in the dead letter queue; it is only acknowledged there after the broker confirmed the new copy.
+- **Headers.** Body, properties, and application headers are kept, except broker bookkeeping and scheduling: `x-death`, `x-first-death-*`, `x-last-death-*`, `x-delivery-count`, `x-opt-delivery-time`, and `x-delay`. A negative `laravel-attempts` is reset to 0.
+- **Loops.** Each retry increments `laravel-dead-letter-retries`; after `RABBITMQ_QUEUE_DEAD_LETTER_MAX_RETRIES` (10) the message stays put.
+
+Skipped messages go back to the dead letter queue at the end of the run, so one bad message never blocks the others. The command prints how many were left and why.
+
+The dead letter queue keeps what used to be discarded, including floods of badly signed messages. Cap it if that matters for your disk:
+
+```php
+'dead_letter' => [
+    'queue' => env('RABBITMQ_QUEUE_DEAD_LETTER'),
+    'queue_arguments' => ['x-max-length' => 100000, 'x-overflow' => 'drop-head'],
+],
+```
+
+Adding a dead letter queue to a queue that already exists changes its arguments, which RabbitMQ refuses on redeclare (`PRECONDITION_FAILED`). For existing queues, set the dead letter exchange with a [policy](https://www.rabbitmq.com/docs/dlx#using-policies) and tell the driver not to declare the arguments itself:
+
+```dotenv
+RABBITMQ_QUEUE_DEAD_LETTER=jobs.dead
+RABBITMQ_QUEUE_DEAD_LETTER_DECLARE_ARGUMENTS=false
+```
 
 ## Running Workers on PAM
 

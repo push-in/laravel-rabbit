@@ -71,7 +71,7 @@ class RealBrokerTest extends TestCase
         usleep(500000);
 
         $this->assertSame(1, $q->deadLetterSize());
-        $this->assertSame(1, $q->retryDeadLetters());
+        $this->assertSame(1, $q->retryDeadLetters()['moved']);
         usleep(300000);
         $this->assertSame(0, $q->deadLetterSize());
 
@@ -80,17 +80,44 @@ class RealBrokerTest extends TestCase
         $this->assertSame('u1', $again->getJobId());
         $again->delete();
 
-        // a tampered message (bad signature) goes to the DLQ, not lost
+        // a tampered message (bad signature) goes to the DLQ and retry leaves it there
         $q->getRabbitConnection()->publish('{"uuid":"evil"}', "it.jobs.$suffix", '', ['headers' => ['laravel-signature' => 'x', 'laravel-queue' => "it.jobs.$suffix"]]);
         usleep(300000);
         $this->assertNull($q->pop());
         usleep(500000);
         $this->assertSame(1, $q->deadLetterSize());
-        $this->assertSame(1, $q->retryDeadLetters());   // still invalid: goes back and is dead-lettered again
+        $this->assertSame(['moved' => 0, 'skipped' => 1, 'reasons' => ['invalid signature' => 1]], $q->retryDeadLetters());
         usleep(300000);
-        $this->assertNull($q->pop());
-        usleep(500000);
         $this->assertSame(1, $q->deadLetterSize());
+    }
+
+    public function test_retry_never_loses_or_misroutes_messages(): void
+    {
+        $suffix = bin2hex(random_bytes(3));
+        $dead = "it.dead2.$suffix";
+        $q = $this->q(['queue' => "it.main.$suffix", 'declare' => false, 'dead_letter' => ['queue' => $dead, 'declare_arguments' => false]]);
+        $conn = $q->getRabbitConnection();
+        $conn->declareQueue($dead, ['durable' => true]);
+
+        // origin queue does not exist (declare=false): broker returns it, nothing is acked
+        $conn->publish('{"uuid":"gone"}', $dead, '', ['headers' => ['x-first-death-queue' => "it.main.$suffix"]]);
+        // forged origin pointing at a queue we do not own, then a reserved name
+        $conn->publish('{"uuid":"forged"}', $dead, '', ['headers' => ['x-first-death-queue' => "victim.$suffix"]]);
+        $conn->publish('{"uuid":"reserved"}', $dead, '', ['headers' => ['x-first-death-queue' => 'amq.evil']]);
+        usleep(300000);
+
+        $result = $q->retryDeadLetters();
+        $this->assertSame(['moved' => 0, 'skipped' => 3, 'reasons' => ['unroutable target' => 1, 'target not allowed' => 2]], $result);
+        usleep(500000);
+        $this->assertSame(3, $q->deadLetterSize());
+
+        // once the queue exists the same messages drain normally, still skipping the forged ones
+        $conn->declareQueue("it.main.$suffix", ['durable' => true]);
+        $result = $q->retryDeadLetters();
+        $this->assertSame(1, $result['moved']);
+        usleep(500000);
+        $this->assertSame(2, $q->deadLetterSize());
+        $this->assertSame(1, $q->size());
     }
 
     public function test_ttl_delay_on_quorum_main_queue(): void
