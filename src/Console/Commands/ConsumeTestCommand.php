@@ -11,7 +11,7 @@ class ConsumeTestCommand extends Command
 {
     protected $signature = 'rabbitmq:consume-test
         {connection? : Laravel Rabbit connection name}
-        {--queue=laravel-rabbit.healthcheck : Queue used for the round-trip test}
+        {--queue= : Queue used for the round-trip test (default: a broker-named exclusive queue)}
         {--timeout=5 : Seconds to wait for the test message}
         {--no-declare : Do not declare the test queue before publishing}
         {--durable : Declare the test queue as durable}
@@ -29,6 +29,7 @@ class ConsumeTestCommand extends Command
                 'timeout' => (float) $this->option('timeout'),
                 'declare' => ! (bool) $this->option('no-declare'),
                 'durable' => (bool) $this->option('durable'),
+                'exclusive' => ! (bool) $this->option('durable') && ! (bool) $this->option('keep-queue'),
                 'auto_delete' => ! (bool) $this->option('keep-queue'),
             ]);
 
@@ -38,7 +39,7 @@ class ConsumeTestCommand extends Command
                 return self::FAILURE;
             }
 
-            $this->info(sprintf('RabbitMQ consume test passed on queue [%s].', $queue));
+            $this->info(sprintf('RabbitMQ consume test passed on queue [%s].', $queue !== '' ? $queue : 'broker-named exclusive queue'));
             $this->line($result->message);
 
             return self::SUCCESS;

@@ -145,6 +145,74 @@ class ArtisanCommandsTest extends TestCase
             ->assertSuccessful();
     }
 
+    public function test_doctor_round_trip_uses_a_broker_named_exclusive_queue_by_default(): void
+    {
+        $fake = $this->bindFakeRabbit();
+        $fake->connection->channel->loopbackPublishes = true;
+
+        $this->artisan('rabbitmq:doctor')
+            ->expectsOutput('[ok] Publish/consume round-trip passed.')
+            ->assertSuccessful();
+
+        $declaration = $fake->connection->channel->queueDeclarations[array_key_last($fake->connection->channel->queueDeclarations)];
+        $this->assertSame('', $declaration['queue']);
+        $this->assertTrue($declaration['exclusive']);
+        $this->assertFalse($declaration['durable']);
+        $this->assertTrue($declaration['autoDelete']);
+        $this->assertSame('amq.gen-fake', $fake->connection->channel->published[array_key_last($fake->connection->channel->published)]['routingKey']);
+    }
+
+    public function test_consume_test_keeps_persistent_queues_non_exclusive(): void
+    {
+        $fake = $this->bindFakeRabbit();
+        $fake->connection->channel->loopbackPublishes = true;
+
+        $this->artisan('rabbitmq:consume-test')
+            ->expectsOutput('RabbitMQ consume test passed on queue [broker-named exclusive queue].')
+            ->assertSuccessful();
+        $this->artisan('rabbitmq:consume-test', ['--queue' => 'healthcheck', '--durable' => true])->assertSuccessful();
+
+        [$default, $durable] = $fake->connection->channel->queueDeclarations;
+        $this->assertTrue($default['exclusive']);
+        $this->assertFalse($durable['exclusive']);
+        $this->assertTrue($durable['durable']);
+    }
+
+    public function test_dead_letters_command_requires_a_dead_letter_queue(): void
+    {
+        $this->bindFakeRabbit();
+
+        $this->artisan('rabbitmq:dead-letters')
+            ->expectsOutput('No dead letter queue is configured. Set RABBITMQ_QUEUE_DEAD_LETTER.')
+            ->assertFailed();
+    }
+
+    public function test_dead_letters_command_shows_and_retries_messages(): void
+    {
+        $fake = $this->bindFakeRabbit();
+        $this->app['config']->set('queue.connections.rabbitmq.dead_letter.queue', 'jobs.dead');
+        $channel = $fake->connection->channel;
+        $channel->declaredMessageCount = 1;
+        $channel->getQueues['jobs.dead'] = [new \Pushin\LaravelRabbit\Tests\Fakes\FakeDeliveredMessage('{"uuid":"a"}', [
+            'message_id' => 'a',
+            'application_headers' => new \PhpAmqpLib\Wire\AMQPTable(['x-first-death-queue' => 'orders']),
+        ])];
+
+        $this->artisan('rabbitmq:dead-letters')
+            ->expectsOutput('Dead letter queue [jobs.dead] has 1 message(s).')
+            ->assertSuccessful();
+
+        $this->artisan('rabbitmq:dead-letters', ['--retry' => true, '--limit' => 0])
+            ->expectsOutput('The --limit option must be at least 1.')
+            ->assertFailed();
+
+        $this->artisan('rabbitmq:dead-letters', ['--retry' => true])
+            ->expectsOutput('Moved 1 message(s) out of dead letter queue [jobs.dead].')
+            ->assertSuccessful();
+
+        $this->assertSame('orders', $channel->published[array_key_last($channel->published)]['routingKey']);
+    }
+
     private function bindFakeRabbit(): FakeAmqpFactory
     {
         $fake = new FakeAmqpFactory(new FakeAmqpConnection());

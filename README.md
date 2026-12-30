@@ -24,6 +24,9 @@ ProcessOrder::dispatch($order)->onQueue('orders');
 - [Quick Start](#quick-start)
 - [Laravel Queue Driver](#laravel-queue-driver)
 - [Delayed Jobs](#delayed-jobs)
+- [Quorum Queues](#quorum-queues)
+- [Dead Letter Queue](#dead-letter-queue)
+- [Running Workers on PAM](#running-workers-on-pam)
 - [RabbitMQ Management API](#rabbitmq-management-api)
 - [Artisan Commands](#artisan-commands)
 - [Low-Level AMQP Usage](#low-level-amqp-usage)
@@ -36,11 +39,12 @@ ProcessOrder::dispatch($order)->onQueue('orders');
 
 | Component | Supported Versions | Notes |
 | --- | --- | --- |
-| PHP | `^8.2` | Tested on modern PHP versions used by Laravel 11, 12, and 13. |
+| PHP | `^8.2` | CI runs PHP 8.2, 8.3, 8.4, and 8.5. |
 | Laravel | `^11.0`, `^12.0`, `^13.0` | Package discovery registers the service provider and facade automatically. |
 | Queue system | Laravel Queue | Adds `queue.connections.rabbitmq` and works with the normal worker commands. |
-| AMQP driver | `php-amqplib/php-amqplib ^3.7` | Used for AMQP 0-9-1 connections and messages. |
-| RabbitMQ | RabbitMQ 3.x and 4.x compatible AMQP API | Management API metrics require the RabbitMQ management plugin. |
+| AMQP driver | `php-amqplib/php-amqplib ^3.7.2` | Used for AMQP 0-9-1 connections and messages. |
+| RabbitMQ | RabbitMQ 3.x and 4.x | CI runs an integration suite against RabbitMQ 4 with the deprecated `transient_nonexcl_queues` and `global_qos` features denied. The `delivery-time` delay strategy needs RabbitMQ 4.4+. Management API metrics require the management plugin. |
+| PAM | `pam artisan queue:work` | Tested with PAM 2.2.43; see [Running Workers on PAM](#running-workers-on-pam). |
 
 ## Feature Overview
 
@@ -49,9 +53,9 @@ ProcessOrder::dispatch($order)->onQueue('orders');
 | Laravel queue driver | `dispatch()`, `onQueue()`, `delay()`, `release()`, `queue:work`, `queue:clear`, `tries`, `backoff`, `timeout`, `retryUntil`, failed jobs, batches, chained jobs, and unique jobs. |
 | AMQP publishing | Plain text, JSON, headers, message properties, mandatory publish, and publisher confirms. |
 | AMQP consuming | Callback consumers, `basic_get`, ack, nack, reject, idle timeout, max messages, and stop when empty. |
-| Delay support | TTL dead-letter queues by default, optional `x-delayed-message` exchange strategy. |
-| Broker topology | Exchanges, queues, bindings, queue arguments, exchange arguments, and automatic declarations. |
-| Operations | `rabbitmq:install`, `rabbitmq:check`, `rabbitmq:setup`, `rabbitmq:stats`, `rabbitmq:management`, `rabbitmq:doctor`, `rabbitmq:consume-test`, and `rabbitmq:purge`. |
+| Delay support | TTL dead-letter queues by default, native quorum queue delivery time on RabbitMQ 4.4+, and the legacy `x-delayed-message` exchange strategy. |
+| Broker topology | Exchanges, queues, bindings, classic and quorum queue types, dead letter queue, queue arguments, exchange arguments, and automatic declarations. |
+| Operations | `rabbitmq:install`, `rabbitmq:check`, `rabbitmq:setup`, `rabbitmq:stats`, `rabbitmq:management`, `rabbitmq:doctor`, `rabbitmq:consume-test`, `rabbitmq:dead-letters`, and `rabbitmq:purge`. |
 | Management API | Overview, nodes, queues, queue metrics, exchanges, consumers, bindings, users, permissions, definitions, aliveness test, and generic HTTP requests. |
 | Security | Queue payload signing, TLS policy, remote `guest` guard, message size guard, Management API TLS policy, and config sanitization. |
 | Reliability | Publisher confirms, QoS/prefetch, heartbeat, timeouts, host failover, reconnect attempts, and return listeners. |
@@ -249,25 +253,100 @@ ProcessOrder::dispatch($order->id)
 
 ## Delayed Jobs
 
-| Strategy | Requires plugin | How it works | Metric support |
+| Strategy | Requires | How it works | Metric support |
 | --- | --- | --- | --- |
-| `ttl` | No | Publishes to a per-delay TTL queue that dead-letters back to the target queue. | `delayed` can be calculated through the Management API. |
-| `x-delayed-message` | Yes | Publishes through RabbitMQ's delayed message exchange plugin. | RabbitMQ does not expose delayed exchange messages as queue depth. |
-| `none` | No | Publishes immediately. | No delayed count. |
+| `ttl` (default) | Nothing | Publishes to a per-delay TTL queue that dead-letters back to the target queue. | `delayed` can be calculated through the Management API. |
+| `delivery-time` | RabbitMQ 4.4+ and `RABBITMQ_QUEUE_TYPE=quorum` | Publishes straight to the work queue with the `x-opt-delivery-time` header; the quorum queue replicates the message and only hands it out at that time. | Delayed messages count in the queue total, not in `delayed`. |
+| `x-delayed-message` | The delayed message exchange plugin | Publishes through the plugin's exchange. | RabbitMQ does not expose delayed exchange messages as queue depth. |
+| `none` | Nothing | Publishes immediately. | No delayed count. |
 
 Default strategy:
 
 ```dotenv
 RABBITMQ_QUEUE_DELAY_STRATEGY=ttl
 RABBITMQ_QUEUE_DELAY_PREFIX=laravel.delay.
+# Optional: declare the per-delay queues as quorum queues too
+RABBITMQ_QUEUE_DELAY_TYPE=quorum
 ```
 
-Delayed message exchange strategy:
+Native delivery time (RabbitMQ 4.4+):
+
+```dotenv
+RABBITMQ_QUEUE_TYPE=quorum
+RABBITMQ_QUEUE_DELAY_STRATEGY=delivery-time
+```
+
+`release($delay)` and `backoff()` use the same strategy, so retries with backoff stop creating one TTL queue per delay value.
+
+> **`x-delayed-message` is legacy.** Team RabbitMQ [no longer maintains the delayed message exchange plugin](https://github.com/rabbitmq/rabbitmq-delayed-message-exchange): it depends on Mnesia, which RabbitMQ removed during the 4.3 cycle. Keep it only for brokers that already run the plugin; new setups should use `ttl` or `delivery-time`.
 
 ```dotenv
 RABBITMQ_QUEUE_DELAY_STRATEGY=x-delayed-message
 RABBITMQ_QUEUE_DELAY_EXCHANGE=laravel.delayed
 ```
+
+## Quorum Queues
+
+[Quorum queues](https://www.rabbitmq.com/docs/quorum-queues) are RabbitMQ's replicated queue type and the recommended choice for durable work queues.
+
+```dotenv
+RABBITMQ_QUEUE_TYPE=quorum
+```
+
+The driver adds `x-queue-type: quorum` when it declares the work queue. Quorum queues must stay durable, non-exclusive, and not auto-delete; the driver throws a `ConfigurationException` before talking to the broker if the config says otherwise. Streams are rejected for the queue driver because they cannot be read with `basic.get`.
+
+The low-level API takes the same setting as `queue.type` (`classic`, `quorum`, or `stream`):
+
+```php
+LaravelRabbit::declareQueue('events', ['type' => 'stream', 'arguments' => ['x-max-age' => '7D']]);
+```
+
+Things to know:
+
+- RabbitMQ does not change the type of an existing queue. Redeclaring `orders` as quorum when it already exists as classic fails with `PRECONDITION_FAILED`; create a new queue name (or drain and delete the old one) and point workers at it.
+- Since RabbitMQ 4.0, quorum queues have a default delivery limit of 20: a message that keeps being returned to the queue (for example, workers crashing mid-job) is dropped after that. Configure a [dead letter queue](#dead-letter-queue) so those messages are kept. Set your own limit with `queue_arguments` (`'x-delivery-limit' => 5`).
+- Values in `queue_arguments` always win over the generated arguments.
+
+## Dead Letter Queue
+
+Point every work queue at one dead letter queue so messages the broker drops are kept instead of discarded:
+
+```dotenv
+RABBITMQ_QUEUE_DEAD_LETTER=jobs.dead
+# Optional
+RABBITMQ_QUEUE_DEAD_LETTER_TYPE=quorum
+```
+
+When it is set, the driver declares `jobs.dead` and adds `x-dead-letter-exchange` / `x-dead-letter-routing-key` to the work queues it declares. Messages land there when they are:
+
+- rejected or nacked without requeue, including deliveries with an invalid payload signature,
+- over a quorum queue's delivery limit,
+- expired by a message TTL or pushed out by a queue length limit.
+
+Jobs that fail inside your code still follow Laravel's normal path (`failed_jobs`, `queue:failed`, `queue:retry`); the dead letter queue covers what never reached a worker or kept crashing it.
+
+Inspect and replay:
+
+```bash
+php artisan rabbitmq:dead-letters                      # count
+php artisan rabbitmq:dead-letters --retry              # move up to 100 messages back to their original queue
+php artisan rabbitmq:dead-letters --retry --limit=10 --queue=orders
+```
+
+`--retry` republishes each message with its original body, properties, and application headers (only the broker's `x-death` bookkeeping is dropped) to the queue it was first dead-lettered from. Nothing is re-signed: a message with a bad signature is verified again by the worker and goes back to the dead letter queue.
+
+Adding a dead letter queue to a queue that already exists changes its arguments, which RabbitMQ refuses on redeclare (`PRECONDITION_FAILED`). For existing queues, apply the dead letter settings with a [policy](https://www.rabbitmq.com/docs/dlx#using-policies) instead, or start with a new queue name.
+
+## Running Workers on PAM
+
+[PAM](https://github.com/push-in/pam) runs Laravel's Artisan commands, so the worker is the usual one:
+
+```bash
+pam artisan queue:work rabbitmq --queue=orders
+pam artisan rabbitmq:doctor
+```
+
+As the PAM Laravel docs say, queue workers and the scheduler are long-running console processes: supervise them separately from `pam start`, never inside the HTTP worker process. The package needs nothing extra on PAM; its test suite, including the RabbitMQ integration tests, passes inside `pam test` on PAM 2.2.43.
 
 ## RabbitMQ Management API
 
@@ -365,13 +444,14 @@ The package also adds RabbitMQ-specific operational commands.
 | `rabbitmq:management` | Inspect broker overview, queues, or one queue through the Management API. | Yes |
 | `rabbitmq:doctor` | Run config, security, connection, Management API, and optional round-trip checks. | Yes |
 | `rabbitmq:consume-test` | Publish and consume a round-trip test message. | Yes, with a test queue. |
+| `rabbitmq:dead-letters` | Count dead-lettered messages or move them back with `--retry`. | Counting, yes. `--retry` moves messages. |
 | `rabbitmq:purge` | Purge a queue. | No |
 
 ### `rabbitmq:doctor`
 
 ```bash
 php artisan rabbitmq:doctor
-php artisan rabbitmq:doctor default --queue=laravel-rabbit.doctor
+php artisan rabbitmq:doctor default --queue=laravel-rabbit.doctor   # use a named queue instead of a broker-named one
 php artisan rabbitmq:doctor --skip-roundtrip
 ```
 
@@ -384,6 +464,8 @@ Checks:
 - AMQP channel can open
 - Management API is reachable when enabled
 - optional publish/consume round trip succeeds
+
+The round trip uses an exclusive, broker-named queue by default (`amq.gen-*`), so it works on RabbitMQ 4 brokers that deny transient non-exclusive queues and leaves nothing behind.
 
 ### `rabbitmq:management`
 
@@ -795,6 +877,13 @@ composer test:unit
 composer test:feature
 ```
 
+The integration suite talks to a real broker and is skipped unless `LARAVEL_RABBIT_IT_PORT` is set:
+
+```bash
+docker run -d --name rabbitmq -p 127.0.0.1:5672:5672 rabbitmq:4-alpine
+LARAVEL_RABBIT_IT_PORT=5672 vendor/bin/phpunit --testsuite Integration
+```
+
 | Test area | Covered |
 | --- | --- |
 | Publishing | Text, JSON, properties, confirms, and routing. |
@@ -802,4 +891,5 @@ composer test:feature
 | Laravel queue | Dispatch, `onQueue`, delayed jobs, release, clear, and worker integration. |
 | Management API | Metrics mapping, command output, TLS policy, and remote `guest` guard. |
 | Security | Queue payload signing, tamper rejection, insecure TLS, remote `guest`, config sanitization, and max message size. |
-| Topology | Exchanges, queues, bindings, queue arguments, and AMQP table conversion. |
+| Topology | Exchanges, queues, bindings, queue types, dead letter queue, queue arguments, and AMQP table conversion. |
+| Integration (RabbitMQ 4) | Doctor and consume-test with transient queues denied, quorum queues, dead letter retry with signed payloads, TTL and delivery-time delays. |

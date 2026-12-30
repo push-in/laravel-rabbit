@@ -1,0 +1,129 @@
+<?php
+
+namespace Pushin\LaravelRabbit\Tests\Integration;
+
+use Illuminate\Support\Facades\Queue;
+use Pushin\LaravelRabbit\Queue\RabbitQueue;
+use Pushin\LaravelRabbit\Tests\TestCase;
+
+/**
+ * Runs against a real RabbitMQ broker. Skipped unless LARAVEL_RABBIT_IT_PORT is set; CI starts
+ * RabbitMQ 4 with deprecated transient non-exclusive queues and global QoS denied.
+ */
+class RealBrokerTest extends TestCase
+{
+    protected function setUp(): void
+    {
+        if ((string) getenv('LARAVEL_RABBIT_IT_PORT') === '') {
+            $this->markTestSkipped('Set LARAVEL_RABBIT_IT_PORT (and optionally LARAVEL_RABBIT_IT_HOST) to run against a real RabbitMQ broker.');
+        }
+
+        parent::setUp();
+    }
+
+    private function host(): string
+    {
+        return (string) (getenv('LARAVEL_RABBIT_IT_HOST') ?: '127.0.0.1');
+    }
+
+    private function port(): int
+    {
+        return (int) getenv('LARAVEL_RABBIT_IT_PORT');
+    }
+
+    protected function defineEnvironment($app): void
+    {
+        $app['config']->set('app.key', 'base64:' . base64_encode(random_bytes(32)));
+        $app['config']->set('laravel-rabbit.connections.default.host', $this->host());
+        $app['config']->set('laravel-rabbit.connections.default.port', $this->port());
+    }
+
+    private function q(array $over = []): RabbitQueue
+    {
+        $cfg = array_replace_recursive(config('queue.connections.rabbitmq'), $over);
+        $name = 'rmq' . md5(json_encode($over) . microtime());
+        config(["queue.connections.$name" => $cfg]);
+        $q = Queue::connection($name);
+        $this->assertInstanceOf(RabbitQueue::class, $q);
+        return $q;
+    }
+
+    public function test_doctor_and_consume_test_pass_on_rabbitmq_4_with_transient_queues_denied(): void
+    {
+        $this->artisan('rabbitmq:doctor')->expectsOutput('[ok] Publish/consume round-trip passed.')->assertSuccessful();
+        $this->artisan('rabbitmq:consume-test')->assertSuccessful();
+        $this->artisan('rabbitmq:consume-test', ['--queue' => 'it.health', '--durable' => true, '--keep-queue' => true])->assertSuccessful();
+    }
+
+    public function test_quorum_queue_with_dead_letter_and_retry_keeps_signatures_valid(): void
+    {
+        $suffix = bin2hex(random_bytes(3));
+        $q = $this->q([
+            'queue' => "it.jobs.$suffix", 'queue_type' => 'quorum',
+            'dead_letter' => ['queue' => "it.dead.$suffix", 'queue_type' => 'quorum'],
+            'security' => ['sign_payloads' => true, 'verify_payload_signatures' => true, 'signing_key' => 'it-signing-key'],
+        ]);
+
+        $q->pushRaw(json_encode(['uuid' => 'u1', 'job' => 'X', 'data' => []]));
+        $job = $q->pop();
+        $this->assertNotNull($job);
+        $job->getRabbitMessage()->nack(false);   // broker dead-letters it
+        usleep(500000);
+
+        $this->assertSame(1, $q->deadLetterSize());
+        $this->assertSame(1, $q->retryDeadLetters());
+        usleep(300000);
+        $this->assertSame(0, $q->deadLetterSize());
+
+        $again = $q->pop();
+        $this->assertNotNull($again, 'retried message must pass signature verification again');
+        $this->assertSame('u1', $again->getJobId());
+        $again->delete();
+
+        // a tampered message (bad signature) goes to the DLQ, not lost
+        $q->getRabbitConnection()->publish('{"uuid":"evil"}', "it.jobs.$suffix", '', ['headers' => ['laravel-signature' => 'x', 'laravel-queue' => "it.jobs.$suffix"]]);
+        usleep(300000);
+        $this->assertNull($q->pop());
+        usleep(500000);
+        $this->assertSame(1, $q->deadLetterSize());
+        $this->assertSame(1, $q->retryDeadLetters());   // still invalid: goes back and is dead-lettered again
+        usleep(300000);
+        $this->assertNull($q->pop());
+        usleep(500000);
+        $this->assertSame(1, $q->deadLetterSize());
+    }
+
+    public function test_ttl_delay_on_quorum_main_queue(): void
+    {
+        $suffix = bin2hex(random_bytes(3));
+        $q = $this->q(['queue' => "it.delay.$suffix", 'queue_type' => 'quorum', 'delay' => ['queue_type' => 'quorum']]);
+        $q->laterRaw(1, json_encode(['uuid' => 'd1', 'job' => 'X', 'data' => []]));
+        $this->assertNull($q->pop());
+        usleep(2500000);
+        $job = $q->pop();
+        $this->assertNotNull($job);
+        $job->delete();
+    }
+
+    public function test_quorum_declare_matches_existing_queue_on_redeclare(): void
+    {
+        $suffix = bin2hex(random_bytes(3));
+        $over = ['queue' => "it.re.$suffix", 'queue_type' => 'quorum'];
+        $this->q($over)->pushRaw('{"uuid":"a"}');
+        $this->assertSame(1, $this->q($over)->size());
+    }
+
+    public function test_delivery_time_delay_on_rabbitmq_4_4_quorum_queues(): void
+    {
+        $suffix = bin2hex(random_bytes(3));
+        $q = $this->q(['queue' => "it.dt.$suffix", 'queue_type' => 'quorum', 'delay' => ['strategy' => 'delivery-time']]);
+        $q->laterRaw(2, json_encode(['uuid' => 'dt1', 'job' => 'X', 'data' => []]));
+        usleep(800000);
+        $this->assertNull($q->pop(), 'message must stay hidden until its delivery time');
+        usleep(2000000);
+        $job = $q->pop();
+        $this->assertNotNull($job);
+        $this->assertSame('dt1', $job->getJobId());
+        $job->delete();
+    }
+}

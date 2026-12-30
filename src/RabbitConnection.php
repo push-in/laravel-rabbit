@@ -173,6 +173,20 @@ class RabbitConnection
     {
         $options = array_replace(data_get($this->config, 'queue', []), $options);
         $queue ??= (string) data_get($options, 'name', '');
+        $arguments = (array) data_get($options, 'arguments', []);
+        $type = strtolower(trim((string) data_get($options, 'type', '')));
+
+        if ($type !== '' && ! array_key_exists('x-queue-type', $arguments)) {
+            if (! in_array($type, ['classic', 'quorum', 'stream'], true)) {
+                throw new ConfigurationException(sprintf('Unsupported RabbitMQ queue type [%s].', $type));
+            }
+
+            if ($type !== 'classic' && (! (bool) data_get($options, 'durable', true) || (bool) data_get($options, 'exclusive', false) || (bool) data_get($options, 'auto_delete', false))) {
+                throw new ConfigurationException(sprintf('%s queues must be durable, non-exclusive and not auto-delete.', ucfirst($type)));
+            }
+
+            $arguments['x-queue-type'] = $type;
+        }
 
         return ($channel ?? $this->channel())->queueDeclare(
             $queue,
@@ -181,7 +195,7 @@ class RabbitConnection
             (bool) data_get($options, 'exclusive', false),
             (bool) data_get($options, 'auto_delete', false),
             (bool) data_get($options, 'nowait', false),
-            (array) data_get($options, 'arguments', []),
+            $arguments,
             $this->nullableInt(data_get($options, 'ticket')),
         );
     }

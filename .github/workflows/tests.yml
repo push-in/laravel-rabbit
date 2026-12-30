@@ -8,6 +8,9 @@ on:
       - 'v*'
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   phpunit:
     name: PHP ${{ matrix.php }} / ${{ matrix.dependencies }}
@@ -20,6 +23,7 @@ jobs:
           - '8.2'
           - '8.3'
           - '8.4'
+          - '8.5'
         dependencies:
           - prefer-stable
           - prefer-lowest
@@ -51,3 +55,38 @@ jobs:
         env:
           DB_CONNECTION: sqlite
           DB_DATABASE: ':memory:'
+
+  rabbitmq:
+    name: RabbitMQ 4 integration
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Start RabbitMQ 4 with deprecated features denied
+        run: |
+          printf 'deprecated_features.permit.transient_nonexcl_queues = false\ndeprecated_features.permit.global_qos = false\nloopback_users = none\n' > "$RUNNER_TEMP/90-ci.conf"
+          docker run -d --name rabbitmq -p 127.0.0.1:5672:5672 -v "$RUNNER_TEMP/90-ci.conf:/etc/rabbitmq/conf.d/90-ci.conf:ro" rabbitmq:4-alpine
+          for i in $(seq 1 60); do
+            if docker exec rabbitmq rabbitmq-diagnostics -q check_port_connectivity >/dev/null 2>&1; then exit 0; fi
+            sleep 2
+          done
+          docker logs rabbitmq
+          exit 1
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.5'
+          extensions: mbstring, openssl, sockets
+          coverage: none
+
+      - name: Install dependencies
+        run: composer update --prefer-stable --prefer-dist --no-interaction --no-progress
+
+      - name: Run integration tests
+        run: vendor/bin/phpunit --testsuite Integration --fail-on-skipped
+        env:
+          LARAVEL_RABBIT_IT_HOST: 127.0.0.1
+          LARAVEL_RABBIT_IT_PORT: '5672'

@@ -49,7 +49,15 @@ class FakeAmqpChannel implements AmqpChannel
 
     public ?AMQPMessage $getMessage = null;
 
+    /** @var array<string, array<int, AMQPMessage>> */
+    public array $getQueues = [];
+
+    /** @var array<int, string> */
+    public array $gets = [];
+
     public bool $loopbackPublishes = false;
+
+    public int $declaredMessageCount = 0;
 
     public bool $consuming = false;
 
@@ -128,7 +136,7 @@ class FakeAmqpChannel implements AmqpChannel
             'ticket',
         );
 
-        return [$queue, 0, 0];
+        return [$queue !== '' ? $queue : 'amq.gen-fake', $this->declaredMessageCount, 0];
     }
 
     public function queueBind(
@@ -168,6 +176,12 @@ class FakeAmqpChannel implements AmqpChannel
 
     public function basicGet(string $queue = '', bool $noAck = false, ?int $ticket = null): ?AMQPMessage
     {
+        $this->gets[] = $queue;
+
+        if (array_key_exists($queue, $this->getQueues)) {
+            return array_shift($this->getQueues[$queue]);
+        }
+
         $message = $this->getMessage;
         $this->getMessage = null;
 

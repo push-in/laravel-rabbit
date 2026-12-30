@@ -19,6 +19,9 @@ return [
         'durable' => (bool) env('RABBITMQ_QUEUE_DURABLE', true),
         'exclusive' => (bool) env('RABBITMQ_QUEUE_EXCLUSIVE', false),
         'auto_delete' => (bool) env('RABBITMQ_QUEUE_AUTO_DELETE', false),
+        // classic or quorum. Quorum queues are RabbitMQ's recommended replicated queue type
+        // and must stay durable, non-exclusive and not auto-delete. Empty = broker default.
+        'queue_type' => env('RABBITMQ_QUEUE_TYPE'),
         'exchange_durable' => (bool) env('RABBITMQ_QUEUE_EXCHANGE_DURABLE', true),
         'exchange_auto_delete' => (bool) env('RABBITMQ_QUEUE_EXCHANGE_AUTO_DELETE', false),
         'queue_arguments' => [],
@@ -43,6 +46,15 @@ return [
             'queue_prefix' => env('RABBITMQ_QUEUE_DELAY_PREFIX', 'laravel.delay.'),
             'auto_delete' => (bool) env('RABBITMQ_QUEUE_DELAY_AUTO_DELETE', false),
             'exchange' => env('RABBITMQ_QUEUE_DELAY_EXCHANGE'),
+            'queue_type' => env('RABBITMQ_QUEUE_DELAY_TYPE'),
+            'queue_arguments' => [],
+        ],
+        // Messages the broker drops (nack/reject without requeue, invalid signatures, quorum
+        // delivery-limit, TTL or length overflow) go here instead of being discarded.
+        // Inspect and replay with: php artisan rabbitmq:dead-letters [--retry]
+        'dead_letter' => [
+            'queue' => env('RABBITMQ_QUEUE_DEAD_LETTER'),
+            'queue_type' => env('RABBITMQ_QUEUE_DEAD_LETTER_TYPE'),
             'queue_arguments' => [],
         ],
     ],
@@ -174,6 +186,7 @@ return [
                 'durable' => (bool) env('RABBITMQ_QUEUE_DURABLE', true),
                 'exclusive' => (bool) env('RABBITMQ_QUEUE_EXCLUSIVE', false),
                 'auto_delete' => (bool) env('RABBITMQ_QUEUE_AUTO_DELETE', false),
+                'type' => env('RABBITMQ_QUEUE_TYPE'),
                 'nowait' => (bool) env('RABBITMQ_QUEUE_NOWAIT', false),
                 'arguments' => [],
                 'ticket' => null,

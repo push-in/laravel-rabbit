@@ -15,7 +15,7 @@ class DoctorCommand extends Command
 {
     protected $signature = 'rabbitmq:doctor
         {connection? : Laravel Rabbit connection name}
-        {--queue=laravel-rabbit.doctor : Queue used for the optional round-trip test}
+        {--queue= : Queue used for the round-trip test (default: a broker-named exclusive queue)}
         {--timeout=5 : Seconds to wait for the round-trip message}
         {--skip-roundtrip : Skip publish/consume round-trip test}';
 
@@ -100,6 +100,7 @@ class DoctorCommand extends Command
                 'timeout' => (float) $this->option('timeout'),
                 'declare' => true,
                 'durable' => false,
+                'exclusive' => true,
                 'auto_delete' => true,
             ]);
 

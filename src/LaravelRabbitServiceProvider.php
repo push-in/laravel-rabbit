@@ -5,6 +5,7 @@ namespace Pushin\LaravelRabbit;
 use Illuminate\Support\ServiceProvider;
 use Pushin\LaravelRabbit\Console\Commands\CheckCommand;
 use Pushin\LaravelRabbit\Console\Commands\ConsumeTestCommand;
+use Pushin\LaravelRabbit\Console\Commands\DeadLettersCommand;
 use Pushin\LaravelRabbit\Console\Commands\DoctorCommand;
 use Pushin\LaravelRabbit\Console\Commands\InstallCommand;
 use Pushin\LaravelRabbit\Console\Commands\ManagementCommand;
@@ -68,6 +69,7 @@ class LaravelRabbitServiceProvider extends ServiceProvider
         $this->commands([
             CheckCommand::class,
             ConsumeTestCommand::class,
+            DeadLettersCommand::class,
             DoctorCommand::class,
             InstallCommand::class,
             ManagementCommand::class,

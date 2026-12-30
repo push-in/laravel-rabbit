@@ -78,7 +78,7 @@ class RabbitQueue extends Queue implements QueueContract, ClearableQueue
             (bool) data_get($this->config, 'exclusive', false),
             (bool) data_get($this->config, 'auto_delete', false),
             false,
-            (array) data_get($this->config, 'queue_arguments', []),
+            $this->queueArguments($queue),
         );
 
         return (int) ($declaration[1] ?? 0);
@@ -196,6 +196,7 @@ class RabbitQueue extends Queue implements QueueContract, ClearableQueue
 
         return match ((string) data_get($this->config, 'delay.strategy', 'ttl')) {
             'x-delayed-message' => $this->laterUsingDelayedExchange($delay, $payload, $this->getQueue($queue), $options),
+            'delivery-time' => $this->laterUsingDeliveryTime($delay, $payload, $this->getQueue($queue), $options),
             'none' => $this->pushRaw($payload, $queue, $options),
             default => $this->laterUsingTtlQueue($delay, $payload, $this->getQueue($queue), $options),
         };
@@ -304,6 +305,7 @@ class RabbitQueue extends Queue implements QueueContract, ClearableQueue
         }
 
         $channel = $this->channel();
+        $this->ensureDeadLetterQueue($queue);
         $exchange = $this->exchange();
 
         if ($exchange !== '') {
@@ -326,7 +328,7 @@ class RabbitQueue extends Queue implements QueueContract, ClearableQueue
             (bool) data_get($this->config, 'exclusive', false),
             (bool) data_get($this->config, 'auto_delete', false),
             false,
-            (array) data_get($this->config, 'queue_arguments', []),
+            $this->queueArguments($queue),
         );
 
         if ($exchange !== '') {
@@ -334,6 +336,206 @@ class RabbitQueue extends Queue implements QueueContract, ClearableQueue
         }
 
         $this->declaredQueues[$queue] = true;
+    }
+
+    public function deadLetterQueue(): ?string
+    {
+        $queue = trim((string) data_get($this->config, 'dead_letter.queue', ''));
+
+        return $queue === '' ? null : $queue;
+    }
+
+    public function deadLetterSize(): int
+    {
+        $queue = $this->deadLetterQueue();
+
+        if ($queue === null) {
+            throw new ConfigurationException('No dead letter queue is configured. Set RABBITMQ_QUEUE_DEAD_LETTER.');
+        }
+
+        $stats = $this->managementQueueStats($queue);
+
+        if ($stats !== null && isset($stats['messages'])) {
+            return (int) $stats['messages'];
+        }
+
+        $this->declareDeadLetterQueue($queue);
+
+        $declaration = $this->channel()->queueDeclare($queue, true);
+
+        return (int) ($declaration[1] ?? 0);
+    }
+
+    /**
+     * Move dead-lettered messages back to the queue they came from.
+     *
+     * Bodies and application headers are republished unchanged (only the broker's x-death
+     * bookkeeping is dropped), so signed payloads keep their original signature and are
+     * verified again by the worker. Nothing is re-signed here.
+     */
+    public function retryDeadLetters(int $limit = 100, ?string $targetQueue = null): int
+    {
+        $deadLetterQueue = $this->deadLetterQueue();
+
+        if ($deadLetterQueue === null) {
+            throw new ConfigurationException('No dead letter queue is configured. Set RABBITMQ_QUEUE_DEAD_LETTER.');
+        }
+
+        if ($targetQueue !== null && $targetQueue === $deadLetterQueue) {
+            throw new ConfigurationException('The retry target cannot be the dead letter queue itself.');
+        }
+
+        $this->declareDeadLetterQueue($deadLetterQueue);
+        $moved = 0;
+
+        while ($moved < $limit) {
+            $message = $this->channel()->basicGet($deadLetterQueue, false);
+
+            if (! $message instanceof AMQPMessage) {
+                break;
+            }
+
+            $headers = $this->messageHeaders($message);
+            $queue = $targetQueue ?? $this->deadLetterOrigin($headers, $deadLetterQueue);
+
+            if ($queue === $deadLetterQueue) {
+                $message->nack(true);
+
+                throw new ConfigurationException('A dead-lettered message points back to the dead letter queue; pass --queue to choose a target.');
+            }
+
+            $this->ensureQueue($queue);
+
+            $properties = [];
+
+            foreach (['content_type', 'content_encoding', 'delivery_mode', 'priority', 'correlation_id', 'reply_to', 'message_id', 'timestamp', 'type', 'app_id'] as $property) {
+                if ($message->has($property)) {
+                    $properties[$property] = $message->get($property);
+                }
+            }
+
+            $properties['headers'] = array_filter(
+                $headers,
+                static fn (string $key): bool => $key !== 'x-death' && ! str_starts_with($key, 'x-first-death-') && ! str_starts_with($key, 'x-last-death-'),
+                ARRAY_FILTER_USE_KEY,
+            );
+
+            try {
+                $this->rabbit()->publish($message->getBody(), $this->routingKey($queue), $this->exchange(), $properties, [
+                    'prepare_channel' => false,
+                    'confirm_select' => true,
+                ]);
+            } catch (Throwable $exception) {
+                $message->nack(true);
+
+                throw $exception;
+            }
+
+            $message->ack();
+            $moved++;
+        }
+
+        return $moved;
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function queueArguments(string $queue): array
+    {
+        $arguments = $this->queueTypeArgument(
+            (string) data_get($this->config, 'queue_type', ''),
+            'queue_type',
+            (bool) data_get($this->config, 'durable', true),
+            (bool) data_get($this->config, 'exclusive', false) || (bool) data_get($this->config, 'auto_delete', false),
+        );
+
+        $deadLetterQueue = $this->deadLetterQueue();
+
+        if ($deadLetterQueue !== null && $queue !== $deadLetterQueue) {
+            $arguments['x-dead-letter-exchange'] = '';
+            $arguments['x-dead-letter-routing-key'] = $deadLetterQueue;
+        }
+
+        return array_replace($arguments, (array) data_get($this->config, 'queue_arguments', []));
+    }
+
+    /**
+     * @return array<string, string>
+     */
+    private function queueTypeArgument(string $type, string $key, bool $durable, bool $transient): array
+    {
+        $type = strtolower(trim($type));
+
+        if ($type === '') {
+            return [];
+        }
+
+        if (! in_array($type, ['classic', 'quorum'], true)) {
+            throw new ConfigurationException(sprintf(
+                'Unsupported RabbitMQ queue type [%s] for [%s]. The Laravel queue driver supports "classic" and "quorum"; streams cannot be read with basic.get.',
+                $type,
+                $key,
+            ));
+        }
+
+        if ($type === 'quorum' && (! $durable || $transient)) {
+            throw new ConfigurationException(sprintf('Quorum queues must be durable, non-exclusive and not auto-delete; check [%s].', $key));
+        }
+
+        return ['x-queue-type' => $type];
+    }
+
+    private function ensureDeadLetterQueue(string $queue): void
+    {
+        $deadLetterQueue = $this->deadLetterQueue();
+
+        if ($deadLetterQueue === null || $queue === $deadLetterQueue) {
+            return;
+        }
+
+        $this->declareDeadLetterQueue($deadLetterQueue);
+    }
+
+    private function declareDeadLetterQueue(string $queue): void
+    {
+        if (isset($this->declaredQueues[$queue]) || ! (bool) data_get($this->config, 'declare', true)) {
+            return;
+        }
+
+        $this->channel()->queueDeclare(
+            $queue,
+            false,
+            true,
+            false,
+            false,
+            false,
+            array_replace(
+                $this->queueTypeArgument((string) data_get($this->config, 'dead_letter.queue_type', ''), 'dead_letter.queue_type', true, false),
+                (array) data_get($this->config, 'dead_letter.queue_arguments', []),
+            ),
+        );
+
+        $this->declaredQueues[$queue] = true;
+    }
+
+    /**
+     * @param array<string, mixed> $headers
+     */
+    private function deadLetterOrigin(array $headers, string $deadLetterQueue): string
+    {
+        $origin = $headers['x-first-death-queue'] ?? null;
+
+        if (! is_string($origin) || $origin === '') {
+            $death = $headers['x-death'][0] ?? null;
+            $origin = is_array($death) ? ($death['queue'] ?? null) : null;
+        }
+
+        if (! is_string($origin) || $origin === '' || str_starts_with($origin, (string) data_get($this->config, 'delay.queue_prefix', 'laravel.delay.'))) {
+            $origin = is_string($headers['laravel-queue'] ?? null) && $headers['laravel-queue'] !== '' ? $headers['laravel-queue'] : $this->default;
+        }
+
+        return $origin;
     }
 
     /**
@@ -353,11 +555,15 @@ class RabbitQueue extends Queue implements QueueContract, ClearableQueue
                 false,
                 (bool) data_get($this->config, 'delay.auto_delete', false),
                 false,
-                array_replace([
-                    'x-message-ttl' => $delay * 1000,
-                    'x-dead-letter-exchange' => $this->exchange(),
-                    'x-dead-letter-routing-key' => $this->routingKey($queue),
-                ], (array) data_get($this->config, 'delay.queue_arguments', [])),
+                array_replace(
+                    $this->queueTypeArgument((string) data_get($this->config, 'delay.queue_type', ''), 'delay.queue_type', true, (bool) data_get($this->config, 'delay.auto_delete', false)),
+                    [
+                        'x-message-ttl' => $delay * 1000,
+                        'x-dead-letter-exchange' => $this->exchange(),
+                        'x-dead-letter-routing-key' => $this->routingKey($queue),
+                    ],
+                    (array) data_get($this->config, 'delay.queue_arguments', []),
+                ),
             );
 
             $this->declaredDelayQueues[$delayQueue] = true;
@@ -375,6 +581,34 @@ class RabbitQueue extends Queue implements QueueContract, ClearableQueue
                 'confirm_select' => true,
             ],
         );
+
+        return $messageId;
+    }
+
+    /**
+     * RabbitMQ 4.4+ quorum queues hold a message until the x-opt-delivery-time header
+     * (Unix time in milliseconds). No plugin and no extra queues are needed.
+     *
+     * @param array<string, mixed> $options
+     */
+    private function laterUsingDeliveryTime(int $delay, string $payload, string $queue, array $options): mixed
+    {
+        if (strtolower(trim((string) data_get($this->config, 'queue_type', ''))) !== 'quorum') {
+            throw new ConfigurationException('The delivery-time delay strategy needs RABBITMQ_QUEUE_TYPE=quorum on RabbitMQ 4.4 or newer.');
+        }
+
+        $this->ensureQueue($queue);
+
+        $messageId = $this->messageId($payload);
+        $properties = $this->messageProperties($payload, $queue, $options, $messageId);
+        $properties['headers']['x-opt-delivery-time'] = (int) floor(microtime(true) * 1000) + $delay * 1000;
+
+        $this->rabbit()->publish($payload, $this->routingKey($queue), $this->exchange(), $properties, [
+            'mandatory' => (bool) data_get($this->config, 'mandatory', false),
+            'wait_for_returns' => (bool) data_get($this->config, 'wait_for_returns', false),
+            'prepare_channel' => false,
+            'confirm_select' => true,
+        ]);
 
         return $messageId;
     }
