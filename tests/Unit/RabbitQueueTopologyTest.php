@@ -342,6 +342,79 @@ class RabbitQueueTopologyTest extends TestCase
         $this->assertSame(5, $next->attempts());
     }
 
+    public function test_retry_keeps_messages_the_broker_nacks(): void
+    {
+        $channel = new FakeAmqpChannel();
+        $channel->rejected = ['default'];
+        $message = $this->deadLetter('{"uuid":"a"}', ['x-first-death-queue' => 'default']);
+        $channel->getQueues['jobs.dead'] = [$message];
+
+        $result = $this->queue($channel, ['dead_letter' => ['queue' => 'jobs.dead']])->retryDeadLetters();
+
+        $this->assertSame(['moved' => 0, 'skipped' => 1, 'reasons' => ['rejected by broker' => 1]], $result);
+        $this->assertFalse($message->acked);
+        $this->assertTrue($message->nacked && $message->requeued);
+    }
+
+    public function test_skipped_messages_do_not_use_up_the_limit(): void
+    {
+        $channel = new FakeAmqpChannel();
+        $bad = array_map(fn (int $i): FakeDeliveredMessage => $this->deadLetter('{"uuid":"bad' . $i . '"}', ['x-first-death-queue' => 'elsewhere']), range(1, 5));
+        $good = $this->deadLetter('{"uuid":"good"}', ['x-first-death-queue' => 'default']);
+        $channel->getQueues['jobs.dead'] = [...$bad, $good];
+
+        $result = $this->queue($channel, ['dead_letter' => ['queue' => 'jobs.dead']])->retryDeadLetters(1);
+
+        $this->assertSame(['moved' => 1, 'skipped' => 5, 'reasons' => ['target not allowed' => 5]], $result);
+        $this->assertTrue($good->acked);
+    }
+
+    public function test_pushes_fail_loudly_when_the_broker_nacks(): void
+    {
+        $channel = new FakeAmqpChannel();
+        $channel->rejected = ['emails'];
+        $nacks = 0;
+        $queue = $this->queue($channel, confirms: true);
+        $queue->getRabbitConnection()->onNack(function () use (&$nacks): void {
+            $nacks++;
+        });
+
+        try {
+            $queue->pushRaw('{"uuid":"a"}', 'emails');
+            $this->fail('Expected a rejected publish.');
+        } catch (\Pushin\LaravelRabbit\Exceptions\PublishRejectedException $exception) {
+            $this->assertStringContainsString('basic.nack', $exception->getMessage());
+        }
+
+        $this->assertSame(1, $nacks);
+        $queue->pushRaw('{"uuid":"b"}', 'reports');
+        $this->assertCount(2, $channel->published);
+    }
+
+    public function test_delivery_time_refuses_brokers_older_than_4_4(): void
+    {
+        $channel = new FakeAmqpChannel();
+        $connection = new FakeAmqpConnection($channel);
+        $connection->native = new class {
+            public function getServerProperties(): array
+            {
+                return ['version' => ['S', '4.3.1']];
+            }
+        };
+        $manager = new RabbitManager(['connection' => 'default', 'connections' => ['default' => ['host' => 'localhost', 'qos' => ['enabled' => false], 'publisher_confirms' => ['enabled' => false]]]], new FakeAmqpFactory($connection));
+        $queue = new RabbitQueue($manager, ['rabbit_connection' => 'default', 'queue' => 'default', 'queue_type' => 'quorum', 'delay' => ['strategy' => 'delivery-time']]);
+        $queue->setContainer(new Container());
+
+        try {
+            $queue->laterRaw(5, '{"uuid":"a"}', 'emails');
+            $this->fail('Expected a configuration exception.');
+        } catch (ConfigurationException $exception) {
+            $this->assertStringContainsString('4.3.1', $exception->getMessage());
+        }
+
+        $this->assertSame([], $channel->published);
+    }
+
     public function test_retry_requires_a_dead_letter_queue(): void
     {
         $this->expectException(ConfigurationException::class);
@@ -365,7 +438,7 @@ class RabbitQueueTopologyTest extends TestCase
     /**
      * @param array<string, mixed> $config
      */
-    private function queue(FakeAmqpChannel $channel, array $config = []): RabbitQueue
+    private function queue(FakeAmqpChannel $channel, array $config = [], bool $confirms = false): RabbitQueue
     {
         $manager = new RabbitManager([
             'connection' => 'default',
@@ -373,7 +446,7 @@ class RabbitQueueTopologyTest extends TestCase
                 'default' => [
                     'host' => 'localhost',
                     'qos' => ['enabled' => false],
-                    'publisher_confirms' => ['enabled' => false],
+                    'publisher_confirms' => ['enabled' => $confirms, 'wait' => true, 'timeout' => 5.0],
                 ],
             ],
         ], new FakeAmqpFactory(new FakeAmqpConnection($channel)));

@@ -153,4 +153,47 @@ class RealBrokerTest extends TestCase
         $this->assertSame('dt1', $job->getJobId());
         $job->delete();
     }
+
+    public function test_broker_nacks_are_never_treated_as_success(): void
+    {
+        $suffix = bin2hex(random_bytes(3));
+        $main = "it.full.$suffix";
+        $dead = "it.full.dead.$suffix";
+        $q = $this->q(['queue' => $main, 'queue_arguments' => ['x-max-length' => 1, 'x-overflow' => 'reject-publish'], 'dead_letter' => ['queue' => $dead]]);
+
+        $q->pushRaw('{"uuid":"first"}');
+
+        // dispatch() into a full reject-publish queue must fail loudly instead of losing the job
+        try {
+            $q->pushRaw('{"uuid":"second"}');
+            $this->fail('Expected the broker to reject the publish.');
+        } catch (\Pushin\LaravelRabbit\Exceptions\PublishRejectedException $exception) {
+            $this->assertStringContainsString('basic.nack', $exception->getMessage());
+        }
+
+        // a dead-lettered message retried into the full queue stays in the dead letter queue
+        $q->getRabbitConnection()->publish('{"uuid":"payment"}', $dead, '', ['headers' => ['x-first-death-queue' => $main]]);
+        usleep(300000);
+        $this->assertSame(['moved' => 0, 'skipped' => 1, 'reasons' => ['rejected by broker' => 1]], $q->retryDeadLetters());
+        usleep(500000);
+        $this->assertSame(1, $q->deadLetterSize());
+        $this->assertSame(1, $q->size());
+    }
+
+    public function test_setup_and_the_queue_driver_agree_on_dead_letter_arguments(): void
+    {
+        $suffix = bin2hex(random_bytes(3));
+        config([
+            'laravel-rabbit.connections.default.queue.name' => "it.setup.$suffix",
+            'queue.connections.rabbitmq.queue' => "it.setup.$suffix",
+            'queue.connections.rabbitmq.dead_letter.queue' => "it.setup.dead.$suffix",
+            'queue.connections.rabbitmq.queue_type' => 'quorum',
+        ]);
+        $this->app->register(\Pushin\LaravelRabbit\LaravelRabbitServiceProvider::class, true);
+        $this->app->forgetInstance(\Pushin\LaravelRabbit\RabbitManager::class);
+
+        $this->artisan('rabbitmq:setup', ['--queue' => "it.setup.$suffix"])->assertSuccessful();
+        Queue::connection('rabbitmq')->pushRaw('{"uuid":"a"}');
+        $this->assertSame(1, Queue::connection('rabbitmq')->size());
+    }
 }

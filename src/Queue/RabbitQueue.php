@@ -12,6 +12,7 @@ use PhpAmqpLib\Wire\AMQPTable;
 use Pushin\LaravelRabbit\Contracts\AmqpChannel;
 use Pushin\LaravelRabbit\Contracts\RabbitManagementClient;
 use Pushin\LaravelRabbit\Exceptions\ConfigurationException;
+use Pushin\LaravelRabbit\Exceptions\PublishRejectedException;
 use Pushin\LaravelRabbit\Management\NullRabbitManagementClient;
 use Pushin\LaravelRabbit\Queue\Jobs\RabbitJob;
 use Pushin\LaravelRabbit\RabbitConnection;
@@ -304,6 +305,7 @@ class RabbitQueue extends Queue implements QueueContract, ClearableQueue
             return;
         }
 
+        $arguments = $this->queueArguments($queue);   // validate before anything reaches the broker
         $channel = $this->channel();
         $this->ensureDeadLetterQueue($queue);
         $exchange = $this->exchange();
@@ -328,7 +330,7 @@ class RabbitQueue extends Queue implements QueueContract, ClearableQueue
             (bool) data_get($this->config, 'exclusive', false),
             (bool) data_get($this->config, 'auto_delete', false),
             false,
-            $this->queueArguments($queue),
+            $arguments,
         );
 
         if ($exchange !== '') {
@@ -397,14 +399,14 @@ class RabbitQueue extends Queue implements QueueContract, ClearableQueue
         $result = ['moved' => 0, 'skipped' => 0, 'reasons' => []];
         /** @var array<int, AMQPMessage> $held */
         $held = [];
-        $returned = false;
 
-        $this->channel()->setReturnListener(static function () use (&$returned): void {
-            $returned = true;
-        });
+        // Scan at most what is in the queue now: skipped messages stay unacknowledged during the
+        // run, and anything dead-lettered again meanwhile lands behind them and waits for the next run.
+        $declaration = $this->channel()->queueDeclare($deadLetterQueue, true);
+        $remaining = (int) ($declaration[1] ?? 0);
 
         try {
-            while ($result['moved'] + $result['skipped'] < $limit) {
+            while ($result['moved'] < $limit && $remaining-- > 0) {
                 $message = $this->channel()->basicGet($deadLetterQueue, false);
 
                 if (! $message instanceof AMQPMessage) {
@@ -425,8 +427,6 @@ class RabbitQueue extends Queue implements QueueContract, ClearableQueue
                 if ($reason === null) {
                     $this->ensureQueue($queue);
 
-                    $returned = false;
-
                     try {
                         $this->rabbit()->publish(
                         $message->getBody(),
@@ -440,16 +440,15 @@ class RabbitQueue extends Queue implements QueueContract, ClearableQueue
                             'wait' => true,
                             'mandatory' => true,
                             'wait_for_returns' => true,
+                            'throw_on_return' => true,
                         ],
                         );
+                    } catch (PublishRejectedException $exception) {
+                        $reason = str_contains($exception->getMessage(), 'basic.return') ? 'unroutable target' : 'rejected by broker';
                     } catch (Throwable $exception) {
                         $held[] = $message;
 
                         throw $exception;
-                    }
-
-                    if ($returned) {
-                        $reason = 'unroutable target';
                     }
                 }
 
@@ -690,6 +689,14 @@ class RabbitQueue extends Queue implements QueueContract, ClearableQueue
     {
         if (strtolower(trim((string) ($this->queueArguments($queue)['x-queue-type'] ?? ''))) !== 'quorum') {
             throw new ConfigurationException('The delivery-time delay strategy needs RABBITMQ_QUEUE_TYPE=quorum on RabbitMQ 4.4 or newer.');
+        }
+
+        // Older brokers ignore x-opt-delivery-time and deliver at once, which would also turn
+        // backoff into an immediate retry loop.
+        $version = $this->rabbit()->serverVersion();
+
+        if ($version !== null && version_compare($version, '4.4.0', '<')) {
+            throw new ConfigurationException(sprintf('The delivery-time delay strategy needs RabbitMQ 4.4 or newer; the broker reports %s.', $version));
         }
 
         $this->ensureQueue($queue);

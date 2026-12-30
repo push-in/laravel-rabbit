@@ -256,7 +256,7 @@ ProcessOrder::dispatch($order->id)
 | Strategy | Requires | How it works | Metric support |
 | --- | --- | --- | --- |
 | `ttl` (default) | Nothing | Publishes to a per-delay TTL queue that dead-letters back to the target queue. | `delayed` can be calculated through the Management API. |
-| `delivery-time` | RabbitMQ 4.4+ and `RABBITMQ_QUEUE_TYPE=quorum` | Publishes straight to the work queue with the `x-opt-delivery-time` header; the quorum queue replicates the message and only hands it out at that time. | Delayed messages count in the queue total, not in `delayed`. |
+| `delivery-time` | RabbitMQ 4.4+ (checked against the broker version) and a quorum work queue | Publishes straight to the work queue with the `x-opt-delivery-time` header; the quorum queue replicates the message and only hands it out at that time. | Delayed messages count in the queue total, not in `delayed`. |
 | `x-delayed-message` | The delayed message exchange plugin | Publishes through the plugin's exchange. | RabbitMQ does not expose delayed exchange messages as queue depth. |
 | `none` | Nothing | Publishes immediately. | No delayed count. |
 
@@ -317,7 +317,7 @@ RABBITMQ_QUEUE_DEAD_LETTER=jobs.dead
 RABBITMQ_QUEUE_DEAD_LETTER_TYPE=quorum
 ```
 
-When it is set, the driver declares `jobs.dead` and adds `x-dead-letter-exchange` / `x-dead-letter-routing-key` to the work queues it declares. Messages land there when they are:
+When it is set, the driver declares `jobs.dead` and adds `x-dead-letter-exchange` / `x-dead-letter-routing-key` to the work queues it declares. If the low-level topology (`connections.*.queue`) declares the same queue name, it gets the same arguments and queue type, so `rabbitmq:setup` and the worker never disagree. Messages land there when they are:
 
 - rejected or nacked without requeue, including deliveries with an invalid payload signature,
 - over a quorum queue's delivery limit,
@@ -336,8 +336,9 @@ php artisan rabbitmq:dead-letters --retry --limit=10 --queue=orders
 How `--retry` decides, message by message:
 
 - **Target.** The queue the message was first dead-lettered from (`x-first-death-queue`, then `x-death`, then the `laravel-queue` header). Those headers can be forged by anyone who can publish to the dead letter queue, so the target must be the default queue or one listed in `RABBITMQ_QUEUE_DEAD_LETTER_RETRY_QUEUES` (comma separated). `--queue=orders` is the operator's explicit choice and skips that list.
-- **Signature.** With payload signing on, the signature is checked against the target before republishing. Nothing is re-signed, so a tampered message, or one signed for another queue, stays in the dead letter queue.
-- **Delivery.** The message is republished with `mandatory` and publisher confirms. If the broker cannot route it (the queue is gone, a binding is missing), it stays in the dead letter queue; it is only acknowledged there after the broker confirmed the new copy.
+- **Signature.** With payload signing on, the signature is checked against the target before republishing. Nothing is re-signed, so a tampered message, or one signed for another queue, stays in the dead letter queue. The signature covers the queue name, so with signing on `--queue=<another queue>` only moves messages that were signed for that queue; the rest are reported as `invalid signature`.
+- **Delivery.** The message is republished with `mandatory` and publisher confirms. If the broker cannot route it (the queue is gone, a binding is missing) or rejects it (`basic.nack`, e.g. a full `reject-publish` queue), it stays in the dead letter queue; it is only acknowledged there after the broker confirmed the new copy.
+- **Scope.** One run looks at most at the messages that were in the dead letter queue when it started. `--limit` counts moved messages only, so skipped ones never use it up.
 - **Headers.** Body, properties, and application headers are kept, except broker bookkeeping and scheduling: `x-death`, `x-first-death-*`, `x-last-death-*`, `x-delivery-count`, `x-opt-delivery-time`, and `x-delay`. A negative `laravel-attempts` is reset to 0.
 - **Loops.** Each retry increments `laravel-dead-letter-retries`; after `RABBITMQ_QUEUE_DEAD_LETTER_MAX_RETRIES` (10) the message stays put.
 
@@ -684,7 +685,7 @@ $rabbit->bindQueue('orders', 'events', 'orders.*');
 
 ### Publisher Confirms
 
-Publisher confirms are enabled by default.
+Publisher confirms are enabled by default. When the publish waits for the confirm, a `basic.nack` from the broker (a full `reject-publish` queue, an unavailable quorum queue, an internal error) throws `Pushin\LaravelRabbit\Exceptions\PublishRejectedException`. That covers `dispatch()` too: a job the broker refused fails the dispatch instead of disappearing.
 
 ```php
 'publisher_confirms' => [
@@ -709,6 +710,8 @@ LaravelRabbit::connection()
         'wait_for_returns' => true,
     ]);
 ```
+
+Listeners registered with `onAck()`, `onNack()`, and `onReturned()` add up: registering one no longer replaces another, and the package keeps tracking the publish outcome. Pass `'throw_on_return' => true` (with `mandatory` and `wait_for_returns`) to get a `PublishRejectedException` for unroutable messages as well.
 
 ### QoS / Prefetch
 

@@ -178,6 +178,40 @@ class ArtisanCommandsTest extends TestCase
         $this->assertTrue($durable['durable']);
     }
 
+    public function test_consume_test_keep_queue_needs_a_name_and_is_durable(): void
+    {
+        $fake = $this->bindFakeRabbit();
+        $fake->connection->channel->loopbackPublishes = true;
+
+        $this->artisan('rabbitmq:consume-test', ['--keep-queue' => true])
+            ->expectsOutput('--keep-queue needs --queue=<name>, otherwise the broker-named queue would be left behind.')
+            ->assertFailed();
+
+        $this->artisan('rabbitmq:consume-test', ['--keep-queue' => true, '--queue' => 'kept'])->assertSuccessful();
+
+        $declaration = $fake->connection->channel->queueDeclarations[0];
+        $this->assertSame('kept', $declaration['queue']);
+        $this->assertTrue($declaration['durable']);
+        $this->assertFalse($declaration['exclusive']);
+        $this->assertFalse($declaration['autoDelete']);
+    }
+
+    public function test_doctor_reports_round_trip_errors_as_failures(): void
+    {
+        $fake = $this->bindFakeRabbit();
+        $this->app->instance(\Pushin\LaravelRabbit\Support\RoundTripTester::class, new class extends \Pushin\LaravelRabbit\Support\RoundTripTester {
+            public function run(\Pushin\LaravelRabbit\RabbitConnection $connection, string $queue, array $options = []): \Pushin\LaravelRabbit\Support\RoundTripResult
+            {
+                throw new \RuntimeException('RESOURCE_LOCKED');
+            }
+        });
+
+        $this->artisan('rabbitmq:doctor', ['--queue' => 'busy'])
+            ->expectsOutput('[fail] Publish/consume round-trip failed.')
+            ->expectsOutput('RESOURCE_LOCKED')
+            ->assertFailed();
+    }
+
     public function test_dead_letters_command_requires_a_dead_letter_queue(): void
     {
         $this->bindFakeRabbit();
@@ -193,7 +227,6 @@ class ArtisanCommandsTest extends TestCase
         $this->app['config']->set('queue.connections.rabbitmq.dead_letter.queue', 'jobs.dead');
         $this->app['config']->set('queue.connections.rabbitmq.dead_letter.retry_queues', 'orders');
         $channel = $fake->connection->channel;
-        $channel->declaredMessageCount = 1;
         $channel->getQueues['jobs.dead'] = [new \Pushin\LaravelRabbit\Tests\Fakes\FakeDeliveredMessage('{"uuid":"a"}', [
             'message_id' => 'a',
             'application_headers' => new \PhpAmqpLib\Wire\AMQPTable(['x-first-death-queue' => 'orders']),
@@ -203,7 +236,7 @@ class ArtisanCommandsTest extends TestCase
         ])];
 
         $this->artisan('rabbitmq:dead-letters')
-            ->expectsOutput('Dead letter queue [jobs.dead] has 1 message(s).')
+            ->expectsOutput('Dead letter queue [jobs.dead] has 2 message(s).')
             ->assertSuccessful();
 
         $this->artisan('rabbitmq:dead-letters', ['--retry' => true, '--limit' => 0])

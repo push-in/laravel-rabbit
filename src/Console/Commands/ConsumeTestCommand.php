@@ -15,7 +15,7 @@ class ConsumeTestCommand extends Command
         {--timeout=5 : Seconds to wait for the test message}
         {--no-declare : Do not declare the test queue before publishing}
         {--durable : Declare the test queue as durable}
-        {--keep-queue : Do not auto-delete the declared test queue}';
+        {--keep-queue : Keep the test queue (declared durable; needs --queue)}';
 
     protected $description = 'Publish and consume a test message through RabbitMQ.';
 
@@ -24,11 +24,18 @@ class ConsumeTestCommand extends Command
         $connectionName = $this->argument('connection') ?: $manager->defaultConnectionName();
         $queue = (string) $this->option('queue');
 
+        if ($this->option('keep-queue') && $queue === '') {
+            $this->error('--keep-queue needs --queue=<name>, otherwise the broker-named queue would be left behind.');
+
+            return self::FAILURE;
+        }
+
         try {
             $result = $tester->run($manager->connection($connectionName), $queue, [
                 'timeout' => (float) $this->option('timeout'),
                 'declare' => ! (bool) $this->option('no-declare'),
-                'durable' => (bool) $this->option('durable'),
+                // RabbitMQ 4 refuses transient non-exclusive queues, so a kept queue is durable
+                'durable' => (bool) $this->option('durable') || (bool) $this->option('keep-queue'),
                 'exclusive' => ! (bool) $this->option('durable') && ! (bool) $this->option('keep-queue'),
                 'auto_delete' => ! (bool) $this->option('keep-queue'),
             ]);

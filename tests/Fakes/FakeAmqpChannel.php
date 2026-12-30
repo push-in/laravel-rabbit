@@ -65,6 +65,29 @@ class FakeAmqpChannel implements AmqpChannel
     /** @var callable|null */
     public $returnListener = null;
 
+    /** @var array<int, string> routing keys the fake broker nacks */
+    public array $rejected = [];
+
+    /** @var callable|null */
+    public $nackHandler = null;
+
+    private function settleLastPublish(bool $returns): void
+    {
+        $last = $this->published[array_key_last($this->published)] ?? null;
+
+        if ($last === null) {
+            return;
+        }
+
+        if ($returns && $last['mandatory'] && in_array($last['routingKey'], $this->unroutable, true) && $this->returnListener !== null) {
+            ($this->returnListener)($last['message']);
+        }
+
+        if (in_array($last['routingKey'], $this->rejected, true) && $this->nackHandler !== null) {
+            ($this->nackHandler)($last['message']);
+        }
+    }
+
     public bool $consuming = false;
 
     private $consumerCallback = null;
@@ -142,7 +165,9 @@ class FakeAmqpChannel implements AmqpChannel
             'ticket',
         );
 
-        return [$queue !== '' ? $queue : 'amq.gen-fake', $this->declaredMessageCount, 0];
+        $count = array_key_exists($queue, $this->getQueues) ? count($this->getQueues[$queue]) : $this->declaredMessageCount;
+
+        return [$queue !== '' ? $queue : 'amq.gen-fake', $count, 0];
     }
 
     public function queueBind(
@@ -247,16 +272,13 @@ class FakeAmqpChannel implements AmqpChannel
     public function waitForPendingAcks(int|float $timeout = 0): void
     {
         $this->ackWaits[] = $timeout;
+        $this->settleLastPublish(false);
     }
 
     public function waitForPendingAcksReturns(int|float $timeout = 0): void
     {
         $this->ackReturnWaits[] = $timeout;
-        $last = $this->published[array_key_last($this->published)] ?? null;
-
-        if ($last !== null && $last['mandatory'] && in_array($last['routingKey'], $this->unroutable, true) && $this->returnListener !== null) {
-            ($this->returnListener)($last['message']);
-        }
+        $this->settleLastPublish(true);
     }
 
     public function setReturnListener(callable $callback): void
@@ -270,5 +292,6 @@ class FakeAmqpChannel implements AmqpChannel
 
     public function setNackHandler(callable $callback): void
     {
+        $this->nackHandler = $callback;
     }
 }

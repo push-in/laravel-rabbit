@@ -236,9 +236,6 @@ class RabbitConnectionTest extends TestCase
         parent::tearDown();
     }
 
-    /**
-     * @param array<string, mixed> $config
-     */
     public function test_declare_queue_maps_the_queue_type_option(): void
     {
         $channel = new FakeAmqpChannel();
@@ -267,6 +264,9 @@ class RabbitConnectionTest extends TestCase
         }
     }
 
+    /**
+     * @param array<string, mixed> $config
+     */
     private function connection(FakeAmqpChannel $channel, array $config = []): RabbitConnection
     {
         $defaults = [

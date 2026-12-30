@@ -13,9 +13,11 @@ class FakeAmqpConnection implements AmqpConnection
     {
     }
 
+    public mixed $native = null;
+
     public function native(): mixed
     {
-        return null;
+        return $this->native;
     }
 
     public function channel(?int $channelId = null): AmqpChannel
