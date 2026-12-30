@@ -353,7 +353,7 @@ The dead letter queue keeps what used to be discarded, including floods of badly
 ],
 ```
 
-`drop-head` keeps the newest messages: a flood (for example, badly signed messages) pushes the oldest legitimate ones out. `reject-publish` keeps what is already there and makes further dead-lettering fail instead. Whichever you pick, alert on the dead letter queue size.
+`drop-head` keeps the newest messages: a flood (for example, badly signed messages) pushes the oldest legitimate ones out. `reject-publish` keeps what is already there instead, and further dead-lettered messages are dropped (RabbitMQ's default dead lettering is at-most-once). Whichever you pick, alert on the dead letter queue size.
 
 Adding a dead letter queue to a queue that already exists changes its arguments, which RabbitMQ refuses on redeclare (`PRECONDITION_FAILED`). For existing queues, set the dead letter exchange with a [policy](https://www.rabbitmq.com/docs/dlx#using-policies) and tell the driver not to declare the arguments itself:
 
