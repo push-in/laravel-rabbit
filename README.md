@@ -342,7 +342,7 @@ How `--retry` decides, message by message:
 - **Headers.** Body, properties, and application headers are kept, except broker bookkeeping and scheduling: `x-death`, `x-first-death-*`, `x-last-death-*`, `x-delivery-count`, `x-opt-delivery-time`, and `x-delay`. A negative `laravel-attempts` is reset to 0.
 - **Loops.** Each retry increments `laravel-dead-letter-retries`; after `RABBITMQ_QUEUE_DEAD_LETTER_MAX_RETRIES` (10) the message stays put.
 
-Messages skipped for a permanent reason (target not allowed, invalid signature, retry limit) are republished unchanged to the back of the dead letter queue, confirmed, and only then acknowledged, so they never pile up at the front and hide movable messages. Messages skipped for a transient reason (rejected by the broker, unroutable) are requeued in place at the end of the run. The command prints how many were left and why.
+Messages skipped for a permanent reason (target not allowed, invalid signature, retry limit) are republished unchanged to the back of the dead letter queue, confirmed, and only then acknowledged, so they never pile up at the front and hide movable messages. Messages skipped for a transient reason (rejected by the broker, unroutable) are requeued in place at the end of the run. The command prints how many were left and why. With N unmovable messages ahead of a movable one, it takes about N / `--scan` runs to reach it.
 
 The dead letter queue keeps what used to be discarded, including floods of badly signed messages. Cap it if that matters for your disk:
 
@@ -352,6 +352,8 @@ The dead letter queue keeps what used to be discarded, including floods of badly
     'queue_arguments' => ['x-max-length' => 100000, 'x-overflow' => 'drop-head'],
 ],
 ```
+
+`drop-head` keeps the newest messages: a flood (for example, badly signed messages) pushes the oldest legitimate ones out. `reject-publish` keeps what is already there and makes further dead-lettering fail instead. Whichever you pick, alert on the dead letter queue size.
 
 Adding a dead letter queue to a queue that already exists changes its arguments, which RabbitMQ refuses on redeclare (`PRECONDITION_FAILED`). For existing queues, set the dead letter exchange with a [policy](https://www.rabbitmq.com/docs/dlx#using-policies) and tell the driver not to declare the arguments itself:
 

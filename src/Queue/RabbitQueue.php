@@ -457,7 +457,15 @@ class RabbitQueue extends Queue implements QueueContract, ClearableQueue
                     // Permanent reasons go to the back of the dead letter queue (confirmed first,
                     // then acked) so they never pile up at the front and hide movable messages.
                     // Transient ones (broker rejected, unroutable) are held and requeued in place.
-                    if (! in_array($reason, ['rejected by broker', 'unroutable target'], true) && $this->parkDeadLetter($message, $deadLetterQueue)) {
+                    try {
+                        $parked = ! in_array($reason, ['rejected by broker', 'unroutable target'], true) && $this->parkDeadLetter($message, $deadLetterQueue);
+                    } catch (Throwable $exception) {
+                        $held[] = $message;
+
+                        throw $exception;
+                    }
+
+                    if ($parked) {
                         $message->ack();
                     } else {
                         $held[] = $message;

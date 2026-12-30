@@ -444,6 +444,27 @@ class RabbitQueueTopologyTest extends TestCase
         $this->assertTrue($message->nacked && $message->requeued);
     }
 
+    public function test_an_unexpected_error_while_parking_requeues_the_message(): void
+    {
+        $channel = new class extends FakeAmqpChannel {
+            public function basicPublish(AMQPMessage $message, string $exchange = '', string $routingKey = '', bool $mandatory = false, bool $immediate = false, ?int $ticket = null): void
+            {
+                throw new \RuntimeException('connection lost');
+            }
+        };
+        $message = $this->deadLetter('{"uuid":"a"}', ['x-first-death-queue' => 'elsewhere']);
+        $channel->getQueues['jobs.dead'] = [$message];
+
+        try {
+            $this->queue($channel, ['dead_letter' => ['queue' => 'jobs.dead']])->retryDeadLetters();
+            $this->fail('Expected the publish failure to bubble up.');
+        } catch (\RuntimeException) {
+        }
+
+        $this->assertFalse($message->acked);
+        $this->assertTrue($message->nacked && $message->requeued);
+    }
+
     public function test_retry_requires_a_dead_letter_queue(): void
     {
         $this->expectException(ConfigurationException::class);
