@@ -32,11 +32,11 @@ class RabbitConnection
     /** @var array<string, bool> channels whose ack/nack/return handlers are installed */
     private array $handledChannels = [];
 
-    /** @var array<string, array{nacked: bool, returned: bool}> outcome of the last publish per channel */
+    /** @var array<string, array{message: AMQPMessage, nacked: bool, returned: bool}> outcome of the publish being confirmed, per channel */
     private array $publishOutcome = [];
 
-    /** @var array{ack: array<int, callable>, nack: array<int, callable>, return: array<int, callable>} */
-    private array $listeners = ['ack' => [], 'nack' => [], 'return' => []];
+    /** @var array{ack: callable|null, nack: callable|null, return: callable|null} */
+    private array $listeners = ['ack' => null, 'nack' => null, 'return' => null];
 
     /**
      * @param array<string, mixed> $config
@@ -287,7 +287,7 @@ class RabbitConnection
         }
 
         $this->installPublishHandlers($channelKey, $channel);
-        $this->publishOutcome[$channelKey] = ['nacked' => false, 'returned' => false];
+        $this->publishOutcome[$channelKey] = ['message' => $message, 'nacked' => false, 'returned' => false];
 
         $channel->basicPublish(
             $message,
@@ -433,7 +433,7 @@ class RabbitConnection
 
     public function onReturned(callable $callback): self
     {
-        $this->listeners['return'][] = $callback;
+        $this->listeners['return'] = $callback;
         $this->installPublishHandlers($this->channelKey(null), $this->channel());
 
         return $this;
@@ -441,7 +441,7 @@ class RabbitConnection
 
     public function onAck(callable $callback): self
     {
-        $this->listeners['ack'][] = $callback;
+        $this->listeners['ack'] = $callback;
         $this->installPublishHandlers($this->channelKey(null), $this->channel());
 
         return $this;
@@ -449,15 +449,17 @@ class RabbitConnection
 
     public function onNack(callable $callback): self
     {
-        $this->listeners['nack'][] = $callback;
+        $this->listeners['nack'] = $callback;
         $this->installPublishHandlers($this->channelKey(null), $this->channel());
 
         return $this;
     }
 
     /**
-     * One set of handlers per channel: they record the publish outcome and fan out to the
-     * listeners registered through onAck()/onNack()/onReturned().
+     * One set of handlers per channel. They record the outcome of the publish being confirmed,
+     * matched to that exact message, so a late nack or return of an earlier unconfirmed publish on
+     * the same channel never fails a later one. The listener set with onAck()/onNack()/onReturned()
+     * is called afterwards; an exception thrown by it is reported and never changes the outcome.
      */
     private function installPublishHandlers(string $key, AmqpChannel $channel): void
     {
@@ -466,28 +468,60 @@ class RabbitConnection
         }
 
         $channel->setAckHandler(function (mixed ...$arguments): void {
-            foreach ($this->listeners['ack'] as $listener) {
-                $listener(...$arguments);
-            }
+            $this->notifyListener('ack', $arguments);
         });
 
         $channel->setNackHandler(function (mixed ...$arguments) use ($key): void {
-            $this->publishOutcome[$key]['nacked'] = true;
-
-            foreach ($this->listeners['nack'] as $listener) {
-                $listener(...$arguments);
+            if (($this->publishOutcome[$key]['message'] ?? null) === ($arguments[0] ?? false)) {
+                $this->publishOutcome[$key]['nacked'] = true;
             }
+
+            $this->notifyListener('nack', $arguments);
         });
 
         $channel->setReturnListener(function (mixed ...$arguments) use ($key): void {
-            $this->publishOutcome[$key]['returned'] = true;
+            $returned = $arguments[4] ?? null;
+            $pending = $this->publishOutcome[$key]['message'] ?? null;
 
-            foreach ($this->listeners['return'] as $listener) {
-                $listener(...$arguments);
+            if ($returned instanceof AMQPMessage && $pending instanceof AMQPMessage && $this->sameMessage($pending, $returned)) {
+                $this->publishOutcome[$key]['returned'] = true;
             }
+
+            $this->notifyListener('return', $arguments);
         });
 
         $this->handledChannels[$key] = true;
+    }
+
+    /**
+     * @param array<int, mixed> $arguments
+     */
+    private function notifyListener(string $type, array $arguments): void
+    {
+        $listener = $this->listeners[$type];
+
+        if ($listener === null) {
+            return;
+        }
+
+        try {
+            $listener(...$arguments);
+        } catch (\Throwable $exception) {
+            if (function_exists('report')) {
+                report($exception);
+            }
+        }
+    }
+
+    private function sameMessage(AMQPMessage $published, AMQPMessage $returned): bool
+    {
+        if ($published->getBody() !== $returned->getBody()) {
+            return false;
+        }
+
+        $id = $published->has('message_id') ? $published->get('message_id') : null;
+
+        return $id === null || ($returned->has('message_id') && $returned->get('message_id') === $id);
     }
 
     public function wait(int|float|null $timeout = null): mixed

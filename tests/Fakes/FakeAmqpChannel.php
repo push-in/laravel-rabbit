@@ -80,7 +80,7 @@ class FakeAmqpChannel implements AmqpChannel
         }
 
         if ($returns && $last['mandatory'] && in_array($last['routingKey'], $this->unroutable, true) && $this->returnListener !== null) {
-            ($this->returnListener)($last['message']);
+            ($this->returnListener)(312, 'NO_ROUTE', $last['exchange'], $last['routingKey'], $last['message']);
         }
 
         if (in_array($last['routingKey'], $this->rejected, true) && $this->nackHandler !== null) {

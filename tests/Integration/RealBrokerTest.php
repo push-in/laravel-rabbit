@@ -196,4 +196,38 @@ class RealBrokerTest extends TestCase
         Queue::connection('rabbitmq')->pushRaw('{"uuid":"a"}');
         $this->assertSame(1, Queue::connection('rabbitmq')->size());
     }
+
+    public function test_a_late_nack_from_an_unconfirmed_publish_never_fails_the_next_one(): void
+    {
+        $suffix = bin2hex(random_bytes(3));
+        $q = $this->q(['queue' => "it.ok.$suffix"]);
+        $conn = $q->getRabbitConnection();
+        $conn->declareQueue("it.zero.$suffix", ['durable' => true, 'arguments' => ['x-max-length' => 0, 'x-overflow' => 'reject-publish']]);
+        $q->pushRaw('{"uuid":"warm"}');      // channel already in confirm mode
+
+        $conn->publish('{"uuid":"lost"}', "it.zero.$suffix", '', [], ['prepare_channel' => false, 'wait' => false]);
+        $q->pushRaw('{"uuid":"real"}');      // must not throw because of the earlier nack
+        usleep(300000);
+
+        $this->assertSame(2, $q->size());
+    }
+
+    public function test_a_throwing_listener_does_not_duplicate_retried_messages(): void
+    {
+        $suffix = bin2hex(random_bytes(3));
+        $dead = "it.ldead.$suffix";
+        $q = $this->q(['queue' => "it.lmain.$suffix", 'dead_letter' => ['queue' => $dead]]);
+        $q->pushRaw('{"uuid":"warm"}');
+        $q->pop()?->delete();
+        $q->getRabbitConnection()->onAck(static function (): void {
+            throw new \RuntimeException('listener bug');
+        });
+        $q->getRabbitConnection()->publish('{"uuid":"payment"}', $dead, '', ['headers' => ['x-first-death-queue' => "it.lmain.$suffix"]], ['prepare_channel' => false]);
+        usleep(300000);
+
+        $this->assertSame(1, $q->retryDeadLetters()['moved']);
+        usleep(500000);
+        $this->assertSame(0, $q->deadLetterSize());
+        $this->assertSame(1, $q->size());
+    }
 }

@@ -711,7 +711,7 @@ LaravelRabbit::connection()
     ]);
 ```
 
-Listeners registered with `onAck()`, `onNack()`, and `onReturned()` add up: registering one no longer replaces another, and the package keeps tracking the publish outcome. Pass `'throw_on_return' => true` (with `mandatory` and `wait_for_returns`) to get a `PublishRejectedException` for unroutable messages as well.
+Each of `onAck()`, `onNack()`, and `onReturned()` keeps one listener (registering again replaces it). The package tracks the confirm outcome itself, matched to the exact message being published, so a late nack of an earlier unconfirmed publish never fails a later one. An exception thrown inside a listener is passed to Laravel's `report()` and does not change the publish result. Pass `'throw_on_return' => true` (with `mandatory` and `wait_for_returns`) to get a `PublishRejectedException` for unroutable messages as well.
 
 ### QoS / Prefetch
 
