@@ -71,9 +71,12 @@ jobs:
       - name: Start RabbitMQ 4.4 with deprecated features denied
         run: |
           printf 'deprecated_features.permit.transient_nonexcl_queues = false\ndeprecated_features.permit.global_qos = false\nloopback_users = none\n' > "$RUNNER_TEMP/90-ci.conf"
+          chmod 644 "$RUNNER_TEMP/90-ci.conf"
           docker run -d --name rabbitmq -p 127.0.0.1:5672:5672 -v "$RUNNER_TEMP/90-ci.conf:/etc/rabbitmq/conf.d/90-ci.conf:ro" rabbitmq:4.4-alpine
+          # Poll the log, not `docker exec rabbitmq-diagnostics`: an early exec as root creates
+          # /var/lib/rabbitmq/.erlang.cookie before the server and the broker then fails with eacces.
           for i in $(seq 1 60); do
-            if docker exec rabbitmq rabbitmq-diagnostics -q check_port_connectivity >/dev/null 2>&1; then exit 0; fi
+            if docker logs rabbitmq 2>&1 | grep -q 'Server startup complete'; then exit 0; fi
             sleep 2
           done
           docker logs rabbitmq
