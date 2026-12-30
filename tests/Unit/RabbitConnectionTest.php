@@ -236,6 +236,34 @@ class RabbitConnectionTest extends TestCase
         parent::tearDown();
     }
 
+    public function test_declare_queue_maps_the_queue_type_option(): void
+    {
+        $channel = new FakeAmqpChannel();
+        $connection = $this->connection($channel);
+
+        $connection->declareQueue('orders', ['type' => 'quorum']);
+        $connection->declareQueue('events', ['type' => 'stream', 'arguments' => ['x-max-age' => '7D']]);
+        $connection->declareQueue('legacy', ['type' => 'quorum', 'arguments' => ['x-queue-type' => 'classic']]);
+
+        $this->assertSame(['x-queue-type' => 'quorum'], $channel->queueDeclarations[0]['arguments']);
+        $this->assertSame(['x-max-age' => '7D', 'x-queue-type' => 'stream'], $channel->queueDeclarations[1]['arguments']);
+        $this->assertSame(['x-queue-type' => 'classic'], $channel->queueDeclarations[2]['arguments']);
+    }
+
+    public function test_declare_queue_rejects_invalid_queue_types(): void
+    {
+        $connection = $this->connection(new FakeAmqpChannel());
+
+        foreach ([['type' => 'lazy'], ['type' => 'quorum', 'durable' => false], ['type' => 'stream', 'exclusive' => true]] as $options) {
+            try {
+                $connection->declareQueue('orders', $options);
+                $this->fail('Expected a configuration exception for ' . json_encode($options));
+            } catch (\Pushin\LaravelRabbit\Exceptions\ConfigurationException) {
+                $this->addToAssertionCount(1);
+            }
+        }
+    }
+
     /**
      * @param array<string, mixed> $config
      */

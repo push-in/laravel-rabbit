@@ -19,6 +19,9 @@ return [
         'durable' => (bool) env('RABBITMQ_QUEUE_DURABLE', true),
         'exclusive' => (bool) env('RABBITMQ_QUEUE_EXCLUSIVE', false),
         'auto_delete' => (bool) env('RABBITMQ_QUEUE_AUTO_DELETE', false),
+        // classic or quorum. Quorum queues are RabbitMQ's recommended replicated queue type
+        // and must stay durable, non-exclusive and not auto-delete. Empty = broker default.
+        'queue_type' => env('RABBITMQ_QUEUE_TYPE'),
         'exchange_durable' => (bool) env('RABBITMQ_QUEUE_EXCHANGE_DURABLE', true),
         'exchange_auto_delete' => (bool) env('RABBITMQ_QUEUE_EXCHANGE_AUTO_DELETE', false),
         'queue_arguments' => [],
@@ -43,7 +46,23 @@ return [
             'queue_prefix' => env('RABBITMQ_QUEUE_DELAY_PREFIX', 'laravel.delay.'),
             'auto_delete' => (bool) env('RABBITMQ_QUEUE_DELAY_AUTO_DELETE', false),
             'exchange' => env('RABBITMQ_QUEUE_DELAY_EXCHANGE'),
+            'queue_type' => env('RABBITMQ_QUEUE_DELAY_TYPE'),
             'queue_arguments' => [],
+        ],
+        // Messages the broker drops (nack/reject without requeue, invalid signatures, quorum
+        // delivery-limit, TTL or length overflow) go here instead of being discarded.
+        // Inspect and replay with: php artisan rabbitmq:dead-letters [--retry]
+        'dead_letter' => [
+            'queue' => env('RABBITMQ_QUEUE_DEAD_LETTER'),
+            'queue_type' => env('RABBITMQ_QUEUE_DEAD_LETTER_TYPE'),
+            // e.g. ['x-max-length' => 100000, 'x-overflow' => 'drop-head'] to cap disk use
+            'queue_arguments' => [],
+            // false when x-dead-letter-* comes from a RabbitMQ policy on existing queues
+            'declare_arguments' => (bool) env('RABBITMQ_QUEUE_DEAD_LETTER_DECLARE_ARGUMENTS', true),
+            // --retry only moves messages back to these queues (the default queue is always allowed)
+            'retry_queues' => env('RABBITMQ_QUEUE_DEAD_LETTER_RETRY_QUEUES', ''),
+            // a message retried this many times stays in the dead letter queue
+            'max_retries' => (int) env('RABBITMQ_QUEUE_DEAD_LETTER_MAX_RETRIES', 10),
         ],
     ],
 
@@ -174,6 +193,7 @@ return [
                 'durable' => (bool) env('RABBITMQ_QUEUE_DURABLE', true),
                 'exclusive' => (bool) env('RABBITMQ_QUEUE_EXCLUSIVE', false),
                 'auto_delete' => (bool) env('RABBITMQ_QUEUE_AUTO_DELETE', false),
+                'type' => env('RABBITMQ_QUEUE_TYPE'),
                 'nowait' => (bool) env('RABBITMQ_QUEUE_NOWAIT', false),
                 'arguments' => [],
                 'ticket' => null,

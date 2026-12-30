@@ -9,6 +9,7 @@ use Pushin\LaravelRabbit\Contracts\AmqpChannel;
 use Pushin\LaravelRabbit\Contracts\AmqpConnection;
 use Pushin\LaravelRabbit\Contracts\AmqpConnectionFactory;
 use Pushin\LaravelRabbit\Exceptions\ConfigurationException;
+use Pushin\LaravelRabbit\Exceptions\PublishRejectedException;
 use Pushin\LaravelRabbit\Exceptions\SecurityException;
 use Pushin\LaravelRabbit\Support\MessageFactory;
 use Pushin\LaravelRabbit\ValueObjects\ConsumerResult;
@@ -27,6 +28,15 @@ class RabbitConnection
 
     /** @var array<string, bool> */
     private array $confirmSelectedChannels = [];
+
+    /** @var array<string, bool> channels whose ack/nack/return handlers are installed */
+    private array $handledChannels = [];
+
+    /** @var array<string, array{message: AMQPMessage, exchange: string, routing_key: string, nacked: bool, returned: bool}> outcome of the publish being confirmed, per channel */
+    private array $publishOutcome = [];
+
+    /** @var array{ack: callable|null, nack: callable|null, return: callable|null} */
+    private array $listeners = ['ack' => null, 'nack' => null, 'return' => null];
 
     /**
      * @param array<string, mixed> $config
@@ -55,10 +65,31 @@ class RabbitConnection
             $this->channels = [];
             $this->preparedChannels = [];
             $this->confirmSelectedChannels = [];
+            $this->handledChannels = [];
             $this->connection = $this->connectionFactory->connect($this->name, $this->config);
         }
 
         return $this->connection;
+    }
+
+    /**
+     * Broker version from the connection handshake (e.g. "4.4.2"), or null when unknown.
+     */
+    public function serverVersion(): ?string
+    {
+        $native = $this->connection()->native();
+
+        if (! is_object($native) || ! method_exists($native, 'getServerProperties')) {
+            return null;
+        }
+
+        $version = ((array) $native->getServerProperties())['version'] ?? null;
+
+        if (is_array($version)) {
+            $version = $version[1] ?? null;
+        }
+
+        return is_string($version) && preg_match('/^\d+\.\d+/', $version) === 1 ? $version : null;
     }
 
     public function reconnect(): AmqpConnection
@@ -78,6 +109,7 @@ class RabbitConnection
         $this->channels = [];
         $this->preparedChannels = [];
         $this->confirmSelectedChannels = [];
+        $this->handledChannels = [];
     }
 
     public function isConnected(): bool
@@ -173,6 +205,20 @@ class RabbitConnection
     {
         $options = array_replace(data_get($this->config, 'queue', []), $options);
         $queue ??= (string) data_get($options, 'name', '');
+        $arguments = (array) data_get($options, 'arguments', []);
+        $type = strtolower(trim((string) ($arguments['x-queue-type'] ?? data_get($options, 'type', ''))));
+
+        if ($type !== '') {
+            if (! in_array($type, ['classic', 'quorum', 'stream'], true)) {
+                throw new ConfigurationException(sprintf('Unsupported RabbitMQ queue type [%s].', $type));
+            }
+
+            if ($type !== 'classic' && (! (bool) data_get($options, 'durable', true) || (bool) data_get($options, 'exclusive', false) || (bool) data_get($options, 'auto_delete', false))) {
+                throw new ConfigurationException(sprintf('%s queues must be durable, non-exclusive and not auto-delete.', ucfirst($type)));
+            }
+
+            $arguments['x-queue-type'] = $type;
+        }
 
         return ($channel ?? $this->channel())->queueDeclare(
             $queue,
@@ -181,7 +227,7 @@ class RabbitConnection
             (bool) data_get($options, 'exclusive', false),
             (bool) data_get($options, 'auto_delete', false),
             (bool) data_get($options, 'nowait', false),
-            (array) data_get($options, 'arguments', []),
+            $arguments,
             $this->nullableInt(data_get($options, 'ticket')),
         );
     }
@@ -240,6 +286,9 @@ class RabbitConnection
             $this->confirmSelectChannel($channelKey, $channel);
         }
 
+        $this->installPublishHandlers($channelKey, $channel);
+        $this->publishOutcome[$channelKey] = ['message' => $message, 'exchange' => $exchange, 'routing_key' => $routingKey, 'nacked' => false, 'returned' => false];
+
         $channel->basicPublish(
             $message,
             $exchange,
@@ -258,6 +307,16 @@ class RabbitConnection
                 $channel->waitForPendingAcksReturns($timeout);
             } else {
                 $channel->waitForPendingAcks($timeout);
+            }
+
+            // A confirmed publish is only a success when the broker acked it. basic.nack (queue
+            // length reject-publish, quorum unavailable, internal error) used to pass silently.
+            if ($this->publishOutcome[$channelKey]['nacked'] ?? false) {
+                throw PublishRejectedException::nacked($exchange, $routingKey);
+            }
+
+            if ((bool) data_get($options, 'throw_on_return', false) && ($this->publishOutcome[$channelKey]['returned'] ?? false)) {
+                throw PublishRejectedException::returned($exchange, $routingKey);
             }
         }
 
@@ -374,23 +433,101 @@ class RabbitConnection
 
     public function onReturned(callable $callback): self
     {
-        $this->channel()->setReturnListener($callback);
+        $this->listeners['return'] = $callback;
+        $this->installPublishHandlers($this->channelKey(null), $this->channel());
 
         return $this;
     }
 
     public function onAck(callable $callback): self
     {
-        $this->channel()->setAckHandler($callback);
+        $this->listeners['ack'] = $callback;
+        $this->installPublishHandlers($this->channelKey(null), $this->channel());
 
         return $this;
     }
 
     public function onNack(callable $callback): self
     {
-        $this->channel()->setNackHandler($callback);
+        $this->listeners['nack'] = $callback;
+        $this->installPublishHandlers($this->channelKey(null), $this->channel());
 
         return $this;
+    }
+
+    /**
+     * One set of handlers per channel. They record the outcome of the publish being confirmed,
+     * matched to that exact message, so a late nack or return of an earlier unconfirmed publish on
+     * the same channel never fails a later one. The listener set with onAck()/onNack()/onReturned()
+     * is called afterwards; an exception thrown by it is reported and never changes the outcome.
+     */
+    private function installPublishHandlers(string $key, AmqpChannel $channel): void
+    {
+        if (isset($this->handledChannels[$key])) {
+            return;
+        }
+
+        $channel->setAckHandler(function (mixed ...$arguments): void {
+            $this->notifyListener('ack', $arguments);
+        });
+
+        $channel->setNackHandler(function (mixed ...$arguments) use ($key): void {
+            if (($this->publishOutcome[$key]['message'] ?? null) === ($arguments[0] ?? false)) {
+                $this->publishOutcome[$key]['nacked'] = true;
+            }
+
+            $this->notifyListener('nack', $arguments);
+        });
+
+        $channel->setReturnListener(function (mixed ...$arguments) use ($key): void {
+            $returned = $arguments[4] ?? null;
+            $pending = $this->publishOutcome[$key]['message'] ?? null;
+
+            if (
+                $returned instanceof AMQPMessage
+                && $pending instanceof AMQPMessage
+                && ($arguments[2] ?? null) === ($this->publishOutcome[$key]['exchange'] ?? null)
+                && ($arguments[3] ?? null) === ($this->publishOutcome[$key]['routing_key'] ?? null)
+                && $this->sameMessage($pending, $returned)
+            ) {
+                $this->publishOutcome[$key]['returned'] = true;
+            }
+
+            $this->notifyListener('return', $arguments);
+        });
+
+        $this->handledChannels[$key] = true;
+    }
+
+    /**
+     * @param array<int, mixed> $arguments
+     */
+    private function notifyListener(string $type, array $arguments): void
+    {
+        $listener = $this->listeners[$type];
+
+        if ($listener === null) {
+            return;
+        }
+
+        try {
+            $listener(...$arguments);
+        } catch (\Throwable $exception) {
+            if (function_exists('report')) {
+                report($exception);
+            }
+        }
+    }
+
+    private function sameMessage(AMQPMessage $published, AMQPMessage $returned): bool
+    {
+        if ($published->getBody() !== $returned->getBody()) {
+            return false;
+        }
+
+        $id = $published->has('message_id') ? $published->get('message_id') : null;
+
+        return $id === null || ($returned->has('message_id') && $returned->get('message_id') === $id);
     }
 
     public function wait(int|float|null $timeout = null): mixed

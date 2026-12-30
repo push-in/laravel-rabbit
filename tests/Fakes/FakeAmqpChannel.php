@@ -49,7 +49,44 @@ class FakeAmqpChannel implements AmqpChannel
 
     public ?AMQPMessage $getMessage = null;
 
+    /** @var array<string, array<int, AMQPMessage>> */
+    public array $getQueues = [];
+
+    /** @var array<int, string> */
+    public array $gets = [];
+
     public bool $loopbackPublishes = false;
+
+    public int $declaredMessageCount = 0;
+
+    /** @var array<int, string> routing keys the fake broker returns as unroutable */
+    public array $unroutable = [];
+
+    /** @var callable|null */
+    public $returnListener = null;
+
+    /** @var array<int, string> routing keys the fake broker nacks */
+    public array $rejected = [];
+
+    /** @var callable|null */
+    public $nackHandler = null;
+
+    private function settleLastPublish(bool $returns): void
+    {
+        $last = $this->published[array_key_last($this->published)] ?? null;
+
+        if ($last === null) {
+            return;
+        }
+
+        if ($returns && $last['mandatory'] && in_array($last['routingKey'], $this->unroutable, true) && $this->returnListener !== null) {
+            ($this->returnListener)(312, 'NO_ROUTE', $last['exchange'], $last['routingKey'], $last['message']);
+        }
+
+        if (in_array($last['routingKey'], $this->rejected, true) && $this->nackHandler !== null) {
+            ($this->nackHandler)($last['message']);
+        }
+    }
 
     public bool $consuming = false;
 
@@ -128,7 +165,9 @@ class FakeAmqpChannel implements AmqpChannel
             'ticket',
         );
 
-        return [$queue, 0, 0];
+        $count = array_key_exists($queue, $this->getQueues) ? count($this->getQueues[$queue]) : $this->declaredMessageCount;
+
+        return [$queue !== '' ? $queue : 'amq.gen-fake', $count, 0];
     }
 
     public function queueBind(
@@ -168,6 +207,12 @@ class FakeAmqpChannel implements AmqpChannel
 
     public function basicGet(string $queue = '', bool $noAck = false, ?int $ticket = null): ?AMQPMessage
     {
+        $this->gets[] = $queue;
+
+        if (array_key_exists($queue, $this->getQueues)) {
+            return array_shift($this->getQueues[$queue]);
+        }
+
         $message = $this->getMessage;
         $this->getMessage = null;
 
@@ -227,15 +272,18 @@ class FakeAmqpChannel implements AmqpChannel
     public function waitForPendingAcks(int|float $timeout = 0): void
     {
         $this->ackWaits[] = $timeout;
+        $this->settleLastPublish(false);
     }
 
     public function waitForPendingAcksReturns(int|float $timeout = 0): void
     {
         $this->ackReturnWaits[] = $timeout;
+        $this->settleLastPublish(true);
     }
 
     public function setReturnListener(callable $callback): void
     {
+        $this->returnListener = $callback;
     }
 
     public function setAckHandler(callable $callback): void
@@ -244,5 +292,6 @@ class FakeAmqpChannel implements AmqpChannel
 
     public function setNackHandler(callable $callback): void
     {
+        $this->nackHandler = $callback;
     }
 }

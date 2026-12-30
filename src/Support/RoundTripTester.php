@@ -20,15 +20,26 @@ class RoundTripTester
         $channel = $connection->channel(prepare: false);
 
         if ($declare) {
-            $channel->queueDeclare(
+            // Exclusive by default: RabbitMQ 4 deprecates transient non-exclusive queues
+            // (transient_nonexcl_queues), so a durable=false shared queue can be refused.
+            // An empty name lets the broker generate a unique amq.gen-* queue for this run.
+            $declaration = $channel->queueDeclare(
                 $queue,
                 false,
                 (bool) ($options['durable'] ?? false),
-                false,
+                (bool) ($options['exclusive'] ?? true),
                 (bool) ($options['auto_delete'] ?? true),
                 false,
                 (array) ($options['arguments'] ?? []),
             );
+
+            if ($queue === '' && is_array($declaration) && is_string($declaration[0] ?? null)) {
+                $queue = $declaration[0];
+            }
+        }
+
+        if ($queue === '') {
+            return new RoundTripResult(false, 'A queue name is required when the round-trip queue is not declared.', $messageId);
         }
 
         $payload = json_encode([
@@ -68,7 +79,7 @@ class RoundTripTester
             if ($this->messageMatches($message, $messageId)) {
                 $message->ack();
 
-                return new RoundTripResult(true, sprintf('Round-trip message [%s] was published and consumed.', $messageId), $messageId);
+                return new RoundTripResult(true, sprintf('Round-trip message [%s] was published and consumed.', $messageId), $messageId, $queue);
             }
 
             $message->nack(true);

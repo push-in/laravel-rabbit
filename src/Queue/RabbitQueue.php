@@ -12,6 +12,7 @@ use PhpAmqpLib\Wire\AMQPTable;
 use Pushin\LaravelRabbit\Contracts\AmqpChannel;
 use Pushin\LaravelRabbit\Contracts\RabbitManagementClient;
 use Pushin\LaravelRabbit\Exceptions\ConfigurationException;
+use Pushin\LaravelRabbit\Exceptions\PublishRejectedException;
 use Pushin\LaravelRabbit\Management\NullRabbitManagementClient;
 use Pushin\LaravelRabbit\Queue\Jobs\RabbitJob;
 use Pushin\LaravelRabbit\RabbitConnection;
@@ -78,7 +79,7 @@ class RabbitQueue extends Queue implements QueueContract, ClearableQueue
             (bool) data_get($this->config, 'exclusive', false),
             (bool) data_get($this->config, 'auto_delete', false),
             false,
-            (array) data_get($this->config, 'queue_arguments', []),
+            $this->queueArguments($queue),
         );
 
         return (int) ($declaration[1] ?? 0);
@@ -196,6 +197,7 @@ class RabbitQueue extends Queue implements QueueContract, ClearableQueue
 
         return match ((string) data_get($this->config, 'delay.strategy', 'ttl')) {
             'x-delayed-message' => $this->laterUsingDelayedExchange($delay, $payload, $this->getQueue($queue), $options),
+            'delivery-time' => $this->laterUsingDeliveryTime($delay, $payload, $this->getQueue($queue), $options),
             'none' => $this->pushRaw($payload, $queue, $options),
             default => $this->laterUsingTtlQueue($delay, $payload, $this->getQueue($queue), $options),
         };
@@ -303,7 +305,9 @@ class RabbitQueue extends Queue implements QueueContract, ClearableQueue
             return;
         }
 
+        $arguments = $this->queueArguments($queue);   // validate before anything reaches the broker
         $channel = $this->channel();
+        $this->ensureDeadLetterQueue($queue);
         $exchange = $this->exchange();
 
         if ($exchange !== '') {
@@ -326,7 +330,7 @@ class RabbitQueue extends Queue implements QueueContract, ClearableQueue
             (bool) data_get($this->config, 'exclusive', false),
             (bool) data_get($this->config, 'auto_delete', false),
             false,
-            (array) data_get($this->config, 'queue_arguments', []),
+            $arguments,
         );
 
         if ($exchange !== '') {
@@ -334,6 +338,345 @@ class RabbitQueue extends Queue implements QueueContract, ClearableQueue
         }
 
         $this->declaredQueues[$queue] = true;
+    }
+
+    public function deadLetterQueue(): ?string
+    {
+        $queue = trim((string) data_get($this->config, 'dead_letter.queue', ''));
+
+        return $queue === '' ? null : $queue;
+    }
+
+    public function deadLetterSize(): int
+    {
+        $queue = $this->deadLetterQueue();
+
+        if ($queue === null) {
+            throw new ConfigurationException('No dead letter queue is configured. Set RABBITMQ_QUEUE_DEAD_LETTER.');
+        }
+
+        $stats = $this->managementQueueStats($queue);
+
+        if ($stats !== null && isset($stats['messages'])) {
+            return (int) $stats['messages'];
+        }
+
+        $this->declareDeadLetterQueue($queue);
+
+        $declaration = $this->channel()->queueDeclare($queue, true);
+
+        return (int) ($declaration[1] ?? 0);
+    }
+
+    /**
+     * Move dead-lettered messages back to the queue they came from.
+     *
+     * Only queues this driver owns are valid targets (the default queue plus dead_letter.retry_queues,
+     * or the explicit $targetQueue chosen by the operator). When payload signing is on, the signature
+     * is checked against the target before republishing; nothing is ever re-signed. Messages that are
+     * skipped stay unacknowledged until the run ends and then go back to the dead letter queue, so one
+     * bad message never blocks the rest. A publish the broker cannot route (mandatory return) is
+     * treated as skipped, never acknowledged. One run looks at no more than $scan messages.
+     *
+     * @return array{moved: int, skipped: int, reasons: array<string, int>}
+     */
+    public function retryDeadLetters(int $limit = 100, ?string $targetQueue = null, int $scan = 1000): array
+    {
+        $deadLetterQueue = $this->deadLetterQueue();
+
+        if ($deadLetterQueue === null) {
+            throw new ConfigurationException('No dead letter queue is configured. Set RABBITMQ_QUEUE_DEAD_LETTER.');
+        }
+
+        if ($targetQueue !== null && $targetQueue === $deadLetterQueue) {
+            throw new ConfigurationException('The retry target cannot be the dead letter queue itself.');
+        }
+
+        $this->declareDeadLetterQueue($deadLetterQueue);
+
+        $allowed = $this->retryTargets($deadLetterQueue);
+        $maxRetries = max(1, (int) data_get($this->config, 'dead_letter.max_retries', 10));
+        $result = ['moved' => 0, 'skipped' => 0, 'reasons' => []];
+        /** @var array<int, AMQPMessage> $held */
+        $held = [];
+
+        // Scan at most what is in the queue now: skipped messages stay unacknowledged during the
+        // run, and anything dead-lettered again meanwhile lands behind them and waits for the next run.
+        $declaration = $this->channel()->queueDeclare($deadLetterQueue, true);
+        // Skipped messages are held in memory until the run ends, so the scan is also capped.
+        $remaining = min((int) ($declaration[1] ?? 0), max(1, $scan));
+
+        try {
+            while ($result['moved'] < $limit && $remaining-- > 0) {
+                $message = $this->channel()->basicGet($deadLetterQueue, false);
+
+                if (! $message instanceof AMQPMessage) {
+                    break;
+                }
+
+                $headers = $this->messageHeaders($message);
+                $queue = $targetQueue ?? $this->deadLetterOrigin($headers);
+                $retries = max(0, (int) ($headers['laravel-dead-letter-retries'] ?? 0));
+
+                $reason = match (true) {
+                    $targetQueue === null && ! in_array($queue, $allowed, true) => 'target not allowed',
+                    $retries >= $maxRetries => 'retry limit reached',
+                    ! $this->messageSignatureIsValid($message, $queue) => 'invalid signature',
+                    default => null,
+                };
+
+                if ($reason === null) {
+                    $this->ensureQueue($queue);
+
+                    try {
+                        $this->rabbit()->publish(
+                        $message->getBody(),
+                        $this->routingKey($queue),
+                        $this->exchange(),
+                        $this->retryProperties($message, $headers, $retries),
+                        [
+                            'prepare_channel' => false,
+                            'confirm_select' => true,
+                            'confirm' => true,
+                            'wait' => true,
+                            'mandatory' => true,
+                            'wait_for_returns' => true,
+                            'throw_on_return' => true,
+                        ],
+                        );
+                    } catch (PublishRejectedException $exception) {
+                        $reason = str_contains($exception->getMessage(), 'basic.return') ? 'unroutable target' : 'rejected by broker';
+                    } catch (Throwable $exception) {
+                        $held[] = $message;
+
+                        throw $exception;
+                    }
+                }
+
+                if ($reason !== null) {
+                    // Permanent reasons go to the back of the dead letter queue (confirmed first,
+                    // then acked) so they never pile up at the front and hide movable messages.
+                    // Transient ones (broker rejected, unroutable) are held and requeued in place.
+                    try {
+                        $parked = ! in_array($reason, ['rejected by broker', 'unroutable target'], true) && $this->parkDeadLetter($message, $deadLetterQueue);
+                    } catch (Throwable $exception) {
+                        $held[] = $message;
+
+                        throw $exception;
+                    }
+
+                    if ($parked) {
+                        $message->ack();
+                    } else {
+                        $held[] = $message;
+                    }
+
+                    $result['skipped']++;
+                    $result['reasons'][$reason] = ($result['reasons'][$reason] ?? 0) + 1;
+                    continue;
+                }
+
+                $message->ack();
+                $result['moved']++;
+            }
+        } finally {
+            foreach ($held as $message) {
+                try {
+                    $message->nack(true);
+                } catch (Throwable) {
+                    // The channel is gone; the broker requeues unacknowledged deliveries itself.
+                }
+            }
+        }
+
+        return $result;
+    }
+
+    private function parkDeadLetter(AMQPMessage $message, string $deadLetterQueue): bool
+    {
+        $properties = [];
+
+        foreach (['content_type', 'content_encoding', 'delivery_mode', 'priority', 'correlation_id', 'reply_to', 'message_id', 'timestamp', 'type', 'app_id'] as $property) {
+            if ($message->has($property)) {
+                $properties[$property] = $message->get($property);
+            }
+        }
+
+        $properties['headers'] = $this->messageHeaders($message);
+
+        try {
+            $this->rabbit()->publish($message->getBody(), $deadLetterQueue, '', $properties, [
+                'prepare_channel' => false,
+                'confirm_select' => true,
+                'confirm' => true,
+                'wait' => true,
+                'mandatory' => true,
+                'wait_for_returns' => true,
+                'throw_on_return' => true,
+            ]);
+        } catch (PublishRejectedException) {
+            return false;
+        }
+
+        return true;
+    }
+
+    /**
+     * @return array<int, string>
+     */
+    private function retryTargets(string $deadLetterQueue): array
+    {
+        $queues = data_get($this->config, 'dead_letter.retry_queues', []);
+        $queues = is_string($queues) ? explode(',', $queues) : (array) $queues;
+        $queues[] = $this->default;
+
+        return array_values(array_filter(
+            array_unique(array_map(static fn (mixed $queue): string => trim((string) $queue), $queues)),
+            static fn (string $queue): bool => $queue !== '' && $queue !== $deadLetterQueue,
+        ));
+    }
+
+    /**
+     * @param array<string, mixed> $headers
+     *
+     * @return array<string, mixed>
+     */
+    private function retryProperties(AMQPMessage $message, array $headers, int $retries): array
+    {
+        $properties = [];
+
+        foreach (['content_type', 'content_encoding', 'delivery_mode', 'priority', 'correlation_id', 'reply_to', 'message_id', 'timestamp', 'type', 'app_id'] as $property) {
+            if ($message->has($property)) {
+                $properties[$property] = $message->get($property);
+            }
+        }
+
+        // Broker bookkeeping and delivery scheduling never survive a retry: x-death history, a
+        // delivery time or delayed-exchange delay that could hide the message, and delivery counts.
+        $headers = array_filter(
+            $headers,
+            static fn (string $key): bool => ! in_array($key, ['x-death', 'x-opt-delivery-time', 'x-delay', 'x-delivery-count'], true)
+                && ! str_starts_with($key, 'x-first-death-')
+                && ! str_starts_with($key, 'x-last-death-'),
+            ARRAY_FILTER_USE_KEY,
+        );
+
+        $headers['laravel-attempts'] = max(0, (int) ($headers['laravel-attempts'] ?? 0));
+        $headers['laravel-dead-letter-retries'] = $retries + 1;
+        $properties['headers'] = $headers;
+
+        return $properties;
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function queueArguments(string $queue): array
+    {
+        $arguments = $this->queueTypeArgument(
+            (string) data_get($this->config, 'queue_type', ''),
+            'queue_type',
+            (bool) data_get($this->config, 'durable', true),
+            $this->queueIsTransient(),
+        );
+
+        $deadLetterQueue = $this->deadLetterQueue();
+
+        if ($deadLetterQueue !== null && $queue !== $deadLetterQueue && (bool) data_get($this->config, 'dead_letter.declare_arguments', true)) {
+            $arguments['x-dead-letter-exchange'] = '';
+            $arguments['x-dead-letter-routing-key'] = $deadLetterQueue;
+        }
+
+        $arguments = array_replace($arguments, (array) data_get($this->config, 'queue_arguments', []));
+
+        if (isset($arguments['x-queue-type'])) {
+            $this->queueTypeArgument((string) $arguments['x-queue-type'], 'queue_arguments.x-queue-type', (bool) data_get($this->config, 'durable', true), $this->queueIsTransient());
+        }
+
+        return $arguments;
+    }
+
+    private function queueIsTransient(): bool
+    {
+        return (bool) data_get($this->config, 'exclusive', false) || (bool) data_get($this->config, 'auto_delete', false);
+    }
+
+    /**
+     * @return array<string, string>
+     */
+    private function queueTypeArgument(string $type, string $key, bool $durable, bool $transient): array
+    {
+        $type = strtolower(trim($type));
+
+        if ($type === '') {
+            return [];
+        }
+
+        if (! in_array($type, ['classic', 'quorum'], true)) {
+            throw new ConfigurationException(sprintf(
+                'Unsupported RabbitMQ queue type [%s] for [%s]. The Laravel queue driver supports "classic" and "quorum"; streams cannot be read with basic.get.',
+                $type,
+                $key,
+            ));
+        }
+
+        if ($type === 'quorum' && (! $durable || $transient)) {
+            throw new ConfigurationException(sprintf('Quorum queues must be durable, non-exclusive and not auto-delete; check [%s].', $key));
+        }
+
+        return ['x-queue-type' => $type];
+    }
+
+    private function ensureDeadLetterQueue(string $queue): void
+    {
+        $deadLetterQueue = $this->deadLetterQueue();
+
+        if ($deadLetterQueue === null || $queue === $deadLetterQueue) {
+            return;
+        }
+
+        $this->declareDeadLetterQueue($deadLetterQueue);
+    }
+
+    private function declareDeadLetterQueue(string $queue): void
+    {
+        if (isset($this->declaredQueues[$queue]) || ! (bool) data_get($this->config, 'declare', true)) {
+            return;
+        }
+
+        $this->channel()->queueDeclare(
+            $queue,
+            false,
+            true,
+            false,
+            false,
+            false,
+            array_replace(
+                $this->queueTypeArgument((string) data_get($this->config, 'dead_letter.queue_type', ''), 'dead_letter.queue_type', true, false),
+                (array) data_get($this->config, 'dead_letter.queue_arguments', []),
+            ),
+        );
+
+        $this->declaredQueues[$queue] = true;
+    }
+
+    /**
+     * @param array<string, mixed> $headers
+     */
+    private function deadLetterOrigin(array $headers): string
+    {
+        $origin = $headers['x-first-death-queue'] ?? null;
+
+        if (! is_string($origin) || $origin === '') {
+            $death = $headers['x-death'][0] ?? null;
+            $origin = is_array($death) ? ($death['queue'] ?? null) : null;
+        }
+
+        if (! is_string($origin) || $origin === '' || str_starts_with($origin, (string) data_get($this->config, 'delay.queue_prefix', 'laravel.delay.'))) {
+            $origin = is_string($headers['laravel-queue'] ?? null) && $headers['laravel-queue'] !== '' ? $headers['laravel-queue'] : $this->default;
+        }
+
+        return $origin;
     }
 
     /**
@@ -346,19 +689,22 @@ class RabbitQueue extends Queue implements QueueContract, ClearableQueue
         $delayQueue = $this->delayQueueName($queue, $delay);
 
         if (! isset($this->declaredDelayQueues[$delayQueue])) {
-            $this->channel()->queueDeclare(
-                $delayQueue,
-                false,
-                true,
-                false,
-                (bool) data_get($this->config, 'delay.auto_delete', false),
-                false,
-                array_replace([
+            $autoDelete = (bool) data_get($this->config, 'delay.auto_delete', false);
+            $arguments = array_replace(
+                $this->queueTypeArgument((string) data_get($this->config, 'delay.queue_type', ''), 'delay.queue_type', true, $autoDelete),
+                [
                     'x-message-ttl' => $delay * 1000,
                     'x-dead-letter-exchange' => $this->exchange(),
                     'x-dead-letter-routing-key' => $this->routingKey($queue),
-                ], (array) data_get($this->config, 'delay.queue_arguments', [])),
+                ],
+                (array) data_get($this->config, 'delay.queue_arguments', []),
             );
+
+            if (isset($arguments['x-queue-type'])) {
+                $this->queueTypeArgument((string) $arguments['x-queue-type'], 'delay.queue_arguments.x-queue-type', true, $autoDelete);
+            }
+
+            $this->channel()->queueDeclare($delayQueue, false, true, false, $autoDelete, false, $arguments);
 
             $this->declaredDelayQueues[$delayQueue] = true;
         }
@@ -375,6 +721,42 @@ class RabbitQueue extends Queue implements QueueContract, ClearableQueue
                 'confirm_select' => true,
             ],
         );
+
+        return $messageId;
+    }
+
+    /**
+     * RabbitMQ 4.4+ quorum queues hold a message until the x-opt-delivery-time header
+     * (Unix time in milliseconds). No plugin and no extra queues are needed.
+     *
+     * @param array<string, mixed> $options
+     */
+    private function laterUsingDeliveryTime(int $delay, string $payload, string $queue, array $options): mixed
+    {
+        if (strtolower(trim((string) ($this->queueArguments($queue)['x-queue-type'] ?? ''))) !== 'quorum') {
+            throw new ConfigurationException('The delivery-time delay strategy needs RABBITMQ_QUEUE_TYPE=quorum on RabbitMQ 4.4 or newer.');
+        }
+
+        // Older brokers ignore x-opt-delivery-time and deliver at once, which would also turn
+        // backoff into an immediate retry loop.
+        $version = $this->rabbit()->serverVersion();
+
+        if ($version !== null && version_compare($version, '4.4.0', '<')) {
+            throw new ConfigurationException(sprintf('The delivery-time delay strategy needs RabbitMQ 4.4 or newer; the broker reports %s.', $version));
+        }
+
+        $this->ensureQueue($queue);
+
+        $messageId = $this->messageId($payload);
+        $properties = $this->messageProperties($payload, $queue, $options, $messageId);
+        $properties['headers']['x-opt-delivery-time'] = (int) floor(microtime(true) * 1000) + $delay * 1000;
+
+        $this->rabbit()->publish($payload, $this->routingKey($queue), $this->exchange(), $properties, [
+            'mandatory' => (bool) data_get($this->config, 'mandatory', false),
+            'wait_for_returns' => (bool) data_get($this->config, 'wait_for_returns', false),
+            'prepare_channel' => false,
+            'confirm_select' => true,
+        ]);
 
         return $messageId;
     }
